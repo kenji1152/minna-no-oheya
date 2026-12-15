@@ -3,7 +3,9 @@
 ケンジ・みきちゃんの2人が使う、非公開のチャットアプリ「みんなのお部屋」の本体です。
 既存の二つの部屋とは別物で、既存の部屋・過去の履歴には触れません。
 
-> **現在はフェーズ2（実装済み・検品待ち）です。** 架空データ・隔離したローカル環境だけで動かす前提で、外部のSupabase/Vercelには未接続です。公開登録・招待メールの送信・本番公開はありません。
+> **現在はフェーズ3（PR #8 のフェーズ2の上に積んだ作業・検品待ち）です。** フェーズ3: 既読・「ここから未読」・返信（引用）・送信取消・スタンプ・画像送信（設計書 §13）。プッシュ通知は作っていません。
+>
+> **フェーズ2（実装済み・検品待ち）:** 架空データ・隔離したローカル環境だけで動かす前提で、外部のSupabase/Vercelには未接続です。公開登録・招待メールの送信・本番公開はありません。
 > 作業票: [#3](https://github.com/kenji1152/minna-no-oheya/issues/3)・[#5](https://github.com/kenji1152/minna-no-oheya/issues/5)（フェーズ1）・[#7](https://github.com/kenji1152/minna-no-oheya/issues/7)（フェーズ2） ／ 設計書: [docs/design.md](docs/design.md)（フェーズ1の合格条件は §11、フェーズ2は §12）
 
 ## 必要なもの
@@ -33,6 +35,7 @@ npm run test:unit   # 再同期・送受信コントローラー(§11.2)・JST/�
 npm run test:db     # 本物のPostgreSQLで: 同時再送(§11.1)・RLS・購読ポリシー・招待/有効化/無効化の状態遷移（疑似Supabase。下記）
 npm run test:real   # 要Docker。実Auth(GoTrue)・実Realtime・実PostgREST・実Postgresを隔離ローカルに起動し、アクセス制御・無効化の反映時間・実アプリ(ブラウザ)を検査して必ず片付ける（下記）
 npm run smoke       # 要 build。未ログインの拒否・PWA・no-store・Service Workerなし
+npm run test:sim    # 要 Playwright。実ブラウザ(Chromium)×専用ビルドの実アプリ×代役サーバー(tests/sim。本物のAuth/REST/Realtime/Storageではない)で、フェーズ3の画面操作を検査。ブラウザが無ければ skip
 npm run test:proxy  # 要 Playwright（buildは不要）。専用にビルド・起動し、x-forwarded-host付きのプロキシ越しでもログイン(Server Action)が拒否されない。作業元の.env*・既存の.nextは使わない。ブラウザが無いと実ブラウザの検査は skip（REQUIRE_BROWSER=1 で失敗扱い）
 ```
 

@@ -10,6 +10,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { deactivateMember, reactivateMember } from "../../scripts/admin-lib.mjs";
 import { buildIsolated, cleanup, freePort, prepareIsolatedApp, startIsolated } from "../proxy/isolated-app.mjs";
+import { makePng } from "../fixtures/fake-image.mjs";
 import { adminClient, invitedActive, keys, makeRoom, saveResult, signedIn, sleep } from "./helpers.mjs";
 
 let playwright = null;
@@ -96,6 +97,39 @@ test("通信復帰（フェーズ1の維持）: オフライン中に届いた�
   assert.equal(await b.page.locator('[data-testid="locked"]').count(), 0);
   await a.ctx.close(); await b.ctx.close();
   t.diagnostic(`復帰から表示まで ${result.reconnectResyncMs}ms`);
+});
+
+test("フェーズ3（実Auth・実Realtime・実Storage・実ブラウザ）: 既読・スタンプ・返信・送信取消・画像が2人の画面で動く", { skip }, async () => {
+  const a = await login(A), b = await login(B);
+  const tag = randomUUID().slice(0, 6);
+  // 既読: Bが開いている間に送ると、Aの投稿に「既読」が付く
+  await say(a.page, `P3既読-${tag}`);
+  assert.ok(await waitText(b.page, `P3既読-${tag}`));
+  await a.page.waitForSelector('[data-testid="read-mark"]', { timeout: 15000 });
+  // 返信（引用）
+  await b.page.locator(".bubble", { hasText: `P3既読-${tag}` }).click();
+  await b.page.locator('[data-testid="act-reply"]').click();
+  await say(b.page, `P3返信-${tag}`);
+  await a.page.locator('[data-testid="quote"]', { hasText: `P3既読-${tag}` }).waitFor({ timeout: 15000 });
+  // スタンプ
+  await a.page.locator('[data-testid="stamp-btn"]').click();
+  await a.page.locator('[data-testid="stamp-love"]').click();
+  await b.page.locator('[data-testid="stamp"][aria-label="大好き"]').first().waitFor({ timeout: 15000 });
+  // 画像（実Storage。架空のPNG）
+  await a.page.locator('[data-testid="image-input"]').setInputFiles({ name: "x.png", mimeType: "image/png", buffer: makePng(24, 18) });
+  await b.page.waitForSelector('[data-testid="chat-image"]', { timeout: 20000 });
+  assert.ok(await b.page.locator('[data-testid="chat-image"]').first().evaluate((i) => i.naturalWidth === 24 && i.naturalHeight === 18));
+  // 送信取消（本文・画像とも）
+  await a.page.locator(".bubble", { hasText: `P3既読-${tag}` }).first().click();
+  await a.page.locator('[data-testid="act-retract"]').click();
+  await a.page.locator('[data-testid="act-retract-confirm"]').click();
+  assert.ok(await (async () => { try { await b.page.waitForFunction((t) => !document.querySelector(".row .bubble:not(.retracted)")?.parentElement?.innerText.startsWith(t), `P3既読-${tag}`, { timeout: 15000 }); return true; } catch { return false; } })());
+  assert.ok(await waitText(b.page, "メッセージの送信を取り消しました"));
+  await a.page.locator('[data-testid="chat-image"]').first().click();
+  await a.page.locator('[data-testid="act-retract"]').click();
+  await a.page.locator('[data-testid="act-retract-confirm"]').click();
+  await b.page.waitForFunction(() => document.querySelectorAll('[data-testid="chat-image"]').length === 0, null, { timeout: 15000 });
+  await a.ctx.close(); await b.ctx.close();
 });
 
 test("開いたままの画面（既存画面）: 無効化の後、新しい本文は画面に出ず、一定時間内に画面が閉じる", { skip }, async (t) => {

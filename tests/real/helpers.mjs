@@ -56,12 +56,12 @@ export async function closeAll() {
 }
 
 /** 非公開チャンネルを購読する。結果（SUBSCRIBED / CHANNEL_ERROR 等）を待って返す。受信は rec に時刻つきで貯める。 */
-export async function subscribePrivate(client, topic, { accessToken, timeoutMs = 15000 } = {}) {
+export async function subscribePrivate(client, topic, { accessToken, timeoutMs = 15000, events = ["message_created"] } = {}) {
   used.add(client);
   await client.realtime.setAuth(accessToken);
   const rec = [];
   const ch = client.channel(topic, { config: { private: true } });
-  ch.on("broadcast", { event: "message_created" }, (m) => rec.push({ at: Date.now(), payload: m.payload }));
+  for (const event of events) ch.on("broadcast", { event }, (m) => rec.push({ at: Date.now(), event, payload: m.payload }));
   const status = await new Promise((resolve) => {
     const t = setTimeout(() => resolve({ status: "TIMEOUT" }), timeoutMs);
     ch.subscribe((s, err) => { if (["SUBSCRIBED", "CHANNEL_ERROR", "TIMED_OUT", "CLOSED"].includes(s)) { clearTimeout(t); resolve({ status: s, error: err?.message }); } });
@@ -82,4 +82,20 @@ export async function waitUntil(fn, { timeoutMs = 8000, everyMs = 50 } = {}) {
 export function saveResult(name, obj) {
   mkdirSync(".local/real-results", { recursive: true });
   writeFileSync(`.local/real-results/${name}.json`, JSON.stringify(obj, null, 2));
+}
+
+/**
+ * Realtimeの通知用テーブル（realtime.messages）は日付で分割されており、「今日の分」はRealtime自身のジョブが起動後しばらくして作る。
+ * それより前に通知を書く（＝送信や既読のトリガー）と no partition エラーになり、購読も 1011 で落ちる。
+ * 起動直後に最初の検査が走る場合に備えて、書き込めるようになるまで待つ。
+ */
+export async function waitForRealtimePartition(db, timeoutMs = 120000) {
+  const ok = await waitUntil(async () => {
+    try {
+      await db.query("begin");
+      await db.query("insert into realtime.messages (topic, extension, event, payload, private) values ('probe','broadcast','probe','{}',true)");
+      return true;
+    } catch { return false; } finally { await db.query("rollback").catch(() => {}); }
+  }, { timeoutMs, everyMs: 1000 });
+  if (!ok) throw new Error("Realtimeの通知用テーブルに今日の分の区画ができませんでした");
 }

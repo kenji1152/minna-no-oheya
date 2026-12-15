@@ -55,6 +55,8 @@ function prepareSecrets() {
   const now = Math.floor(Date.now() / 1000);
   const exp = now + 60 * 60 * 24 * 2; // 管理用キーは2日で失効
   const jwtExp = process.env.REAL_JWT_EXP ?? "3600";
+  const anonKey = jwt(secret, { role: "anon", iss: "minna-local", iat: now, exp });
+  const serviceKey = jwt(secret, { role: "service_role", iss: "minna-local", iat: now, exp });
   writeFileSync(ENV_FILE, [
     `DB_PASSWORD=${randomBytes(24).toString("hex")}`,
     `JWT_SECRET=${secret}`,
@@ -62,13 +64,11 @@ function prepareSecrets() {
     `REALTIME_SECRET_KEY_BASE=${randomBytes(48).toString("hex")}`,
     `API_PORT=${apiPort}`,
     `DB_PORT=${dbPort}`,
+    `ANON_KEY=${anonKey}`,
+    `SERVICE_KEY=${serviceKey}`,
     `REALTIME_RUNTIME_EXS=${preparedRuntimeExs()}`,
   ].join("\n") + "\n", { mode: 0o600 });
-  writeFileSync(KEYS_FILE, JSON.stringify({
-    url: `http://127.0.0.1:${apiPort}`,
-    anonKey: jwt(secret, { role: "anon", iss: "minna-local", iat: now, exp }),
-    serviceKey: jwt(secret, { role: "service_role", iss: "minna-local", iat: now, exp }),
-  }), { mode: 0o600 });
+  writeFileSync(KEYS_FILE, JSON.stringify({ url: `http://127.0.0.1:${apiPort}`, anonKey, serviceKey }), { mode: 0o600 });
 }
 
 async function waitFor(label, fn, ms = 180000) {
@@ -91,6 +91,11 @@ export async function up() {
   const { url, anonKey } = loadKeys();
   await waitFor("Auth", async () => (await fetch(`${url}/auth/v1/health`, { headers: { apikey: anonKey } })).ok);
   await waitFor("REST", async () => (await fetch(`${url}/rest/v1/`, { headers: { apikey: anonKey } })).status < 500);
+  // 画像の置き場（storage-api）が自分のスキーマ（storage.buckets / storage.objects）を作り終えるまで待つ。マイグレーションはその後に流す。
+  await waitFor("Storage", async () => {
+    const q = psql("select to_regclass('storage.objects') is not null and to_regclass('storage.buckets') is not null");
+    return q.stdout.trim() === "t" ? true : `storage.objects 未作成 ${q.stderr.trim()}`;
+  }, 240000);
   // Realtimeのテナント（公式の自己ホスト構成が seed する realtime-dev）の移行が終わり、realtime.messages ができるまで待つ。
   await waitFor("Realtime", async () => {
     const h = await fetch(`${url}/realtime/v1/api/tenants/realtime-dev/health`, { headers: { apikey: anonKey, Authorization: `Bearer ${anonKey}` } });
