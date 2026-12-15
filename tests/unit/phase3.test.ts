@@ -136,6 +136,24 @@ test("古い引用元を取り込む: 窓の手前まで読み込み、順番ど
   assert.deepEqual(bad.snapshot().visible.map((x) => x.seq), [10]);
 });
 
+test("古い引用元が2回続いても、途中の未取得区間を取りこぼさない（Codex指摘: 1〜1000だけ取って1500を飛ばす）", async () => {
+  const all = [1, 2, 3, 1500, 1501, 2001].map((n) => row(n));
+  // 上限（fetchRange の1000件）で 1〜3 しか来なかった状況を再現: 1500 は未取得のまま、最小seqだけが小さくなる
+  const { ctl, calls } = ctlWith({ initial: [row(2001), row(2002)], range: [row(1), row(2), row(3)] });
+  assert.equal(await ctl.loadFrom(1), true);
+  assert.equal(ctl.snapshot().visible.some((x) => x.seq === 1500), false);
+  calls.range.length = 0;
+  const { ctl: c2, calls: k2 } = ctlWith({ initial: [row(2001), row(2002)], range: all });
+  assert.equal(await c2.loadFrom(1), true);
+  assert.equal(await c2.loadFrom(1500), true);
+  assert.equal(c2.snapshot().visible.some((x) => x.seq === 1500), true);
+  // 最小seqが小さい（行1を持つ）状態で 1500 を押しても、持っていなければ取りに行く
+  const r = await ctl.loadFrom(1500);
+  assert.equal(r, false, "取得できなかった（範囲に無い）なら成功にしない");
+  assert.deepEqual(calls.range[0], [1500, 2001], "最小seqとの比較で省略せず、未取得の区間を取りに行く");
+  assert.ok(k2.range.length >= 1);
+});
+
 test("スタンプ・返信つきの送信: 内容がそのままRPCに渡り、失敗後の再試行でも同じ内容・同じIDで送る", async () => {
   let ok = false; const ids: string[] = [];
   const { ctl, calls } = ctlWith({ initial: [row(1)], rpc: async (cmid, out) => { ids.push(cmid); if (!ok) throw new Error("net"); return row(2, ME, { client_message_id: cmid, kind: out.kind, body: out.body, reply_to_id: out.replyToId ?? null }); } });

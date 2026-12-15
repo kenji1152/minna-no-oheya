@@ -103,11 +103,12 @@ export class RoomController<T extends Message> {
   /** 引用元など、いま持っている窓より古い投稿を、指定のseqから窓の手前まで取り込む。 */
   async loadFrom(fromSeq: number): Promise<boolean> {
     if (!this.deps.fetchRange) return false;
+    if (this.state.rows.has(fromSeq)) return true; // 実際に持っている行だけを「取得済み」とみなす（最小seqとの比較では、途中の未取得区間を見落とす）
     const seqs = [...this.state.rows.keys()];
-    const lowest = seqs.length ? Math.min(...seqs) : 0;
-    if (fromSeq >= lowest) return true;
+    const above = seqs.filter((q) => q > fromSeq);
+    const nextHeld = above.length ? Math.min(...above) : Number.MAX_SAFE_INTEGER; // fromSeq より後で、最初に持っている行まで（途中の穴を埋める）
     try {
-      const rows = await this.deps.fetchRange(fromSeq, lowest);
+      const rows = await this.deps.fetchRange(fromSeq, nextHeld);
       this.state = applyRows(this.state, rows);
       this.changed();
       return this.state.rows.has(fromSeq);
