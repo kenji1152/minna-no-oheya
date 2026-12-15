@@ -29,7 +29,7 @@ npm run dev       # 開発サーバー http://localhost:3000
 ```bash
 npm run typecheck   # 型検査
 npm run build       # 本番ビルド
-npm run test:unit   # 再同期ロジック(§11.2)・JST/本文検査
+npm run test:unit   # 再同期・送受信コントローラー(§11.2)・JST/本文検査
 npm run test:db     # 本物のPostgreSQLで: 同時再送(§11.1)・RLS・購読ポリシー（疑似Supabase。下記）
 npm run smoke       # 要 build。未ログインの拒否・PWA・no-store・Service Workerなし
 ```
@@ -71,6 +71,7 @@ npm run smoke       # 要 build。未ログインの拒否・PWA・no-store・Se
 app/                 画面（/login、トーク /）、manifest（PWA）
 proxy.ts             認証ゲート（未ログインは /login）。本当の拒否はDBのRLS
 lib/sync.ts          受信の再同期（連続したseqだけ確定、抜けはDBから取り直す）
+lib/room-controller.ts 送受信の状態管理（取得中に届いた行を消さない／抜けの先の送信は「送信済み・同期待ち」で仮表示）
 lib/supabase/        ブラウザ/サーバーのクライアント（anonキー＋ログイン中ユーザーの権限のみ）
 supabase/migrations  テーブル・RLS・send_message・Realtime通知・購読ポリシー
 supabase/tests       疑似Supabase（テスト専用）

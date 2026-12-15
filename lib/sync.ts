@@ -55,28 +55,40 @@ export type SyncResult<T extends Row> =
   | { ok: false; state: SyncState<T>; attempts: number; error: "gap" | "fetch" };
 
 /**
- * 最後に連続して確認できた seq より後を DB から読み直し、抜けが埋まるまで繰り返す。
- * 抜けが埋まらなければ失敗を返す（欠けたまま先へ進めない）。
+ * 最新の状態に対して取り直す版。取得中に届いた送信成功行・通知を消さない。
+ * - 取得の開始時に「そのときの最後の連続位置」から読む。
+ * - 応答は、**応答が返った時点の最新の状態**に取り込む（開始時点の古い状態で上書きしない）。
+ *   古い・空の応答が遅れて返っても、既に確定した行は消えず、確認できた位置も戻らない。
+ * 抜けが埋まらなければ再試行し、それでも埋まらなければ失敗を返す（欠けたまま先へ進めない）。
  * 通知が無くても（復帰・再接続）、1回は読み直す。
  */
-export async function resync<T extends Row>(
-  initial: SyncState<T>,
+export async function resyncLive<T extends Row>(
+  io: { get: () => SyncState<T>; set: (s: SyncState<T>) => void },
   fetchAfter: FetchAfter<T>,
   opts: { maxAttempts?: number; wait?: (attempt: number) => Promise<void> } = {},
 ): Promise<SyncResult<T>> {
   const maxAttempts = opts.maxAttempts ?? 4;
-  let state = initial;
   let lastError: "gap" | "fetch" = "gap";
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      const fetched = await fetchAfter(state.lastContiguous);
-      state = applyRows(state, fetched);
+      const fetched = await fetchAfter(io.get().lastContiguous);
+      io.set(applyRows(io.get(), fetched)); // 応答時点の最新状態へ（上書きしない）
       lastError = "gap";
-      if (!hasGap(state)) return { ok: true, state, attempts: attempt };
+      if (!hasGap(io.get())) return { ok: true, state: io.get(), attempts: attempt };
     } catch {
       lastError = "fetch";
     }
     if (attempt < maxAttempts && opts.wait) await opts.wait(attempt);
   }
-  return { ok: false, state, attempts: maxAttempts, error: lastError };
+  return { ok: false, state: io.get(), attempts: maxAttempts, error: lastError };
+}
+
+/** 状態を引数で受け取る簡易版（テスト・単発用）。 */
+export async function resync<T extends Row>(
+  initial: SyncState<T>,
+  fetchAfter: FetchAfter<T>,
+  opts: { maxAttempts?: number; wait?: (attempt: number) => Promise<void> } = {},
+): Promise<SyncResult<T>> {
+  let state = initial;
+  return resyncLive({ get: () => state, set: (s) => { state = s; } }, fetchAfter, opts);
 }
