@@ -20,7 +20,12 @@ export function createSyncState<T extends Row>(): SyncState<T> {
 /** DBから取得した行を取り込む。重複・順不同でも結果は同じ。 */
 export function applyRows<T extends Row>(state: SyncState<T>, incoming: readonly T[], opts: { windowStart?: boolean } = {}): SyncState<T> {
   const rows = new Map(state.rows);
-  for (const r of incoming) rows.set(r.seq, r);
+  for (const r of incoming) {
+    // 取消は元に戻らない: 古い応答（取消の前に取った行）が遅れて届いても、取消済みの行を元の内容で上書きしない。
+    const old = rows.get(r.seq) as (T & { deleted_at?: string | null }) | undefined;
+    if (old?.deleted_at && !(r as T & { deleted_at?: string | null }).deleted_at) continue;
+    rows.set(r.seq, r);
+  }
   let last = state.lastContiguous;
   if (opts.windowStart && last === 0 && incoming.length > 0) {
     // 初回読み込み（最新N件）: 窓の先頭より前は「既に確認済みの履歴」として扱い、窓の中の連続性だけ見る。

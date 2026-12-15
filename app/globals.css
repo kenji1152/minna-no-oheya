@@ -49,3 +49,30 @@ button { font: inherit; }
 .composer .btn:disabled { opacity: .4; }
 .count { position: absolute; right: 80px; bottom: calc(env(safe-area-inset-bottom) + 58px); font-size: 11px; color: var(--muted); }
 .count.over { color: var(--danger); }
+
+/* ---- フェーズ3: 既読・未読の区切り・引用・取消・スタンプ ---- */
+.meta .read { color: var(--accent); font-size: 10px; }
+.unread-divider { display: flex; align-items: center; gap: 8px; margin: 14px 4px 6px; color: var(--accent); font-size: 12px; }
+.unread-divider::before, .unread-divider::after { content: ""; flex: 1; height: 1px; background: var(--accent); opacity: .5; }
+.row.flash .bubble, .row.flash .stamp { animation: flash 1.3s ease-out; }
+@keyframes flash { 0%, 40% { box-shadow: 0 0 0 3px #f2c94c; } 100% { box-shadow: 0 0 0 0 transparent; } }
+.bubble.retracted { background: transparent; border: 1px dashed var(--line); color: var(--muted); font-size: 13px; }
+.row.me .bubble.retracted { background: transparent; border: 1px dashed var(--line); }
+.quote { display: grid; gap: 1px; width: 100%; text-align: left; margin: 0 0 6px; padding: 4px 8px; border: 0; border-left: 3px solid var(--accent); border-radius: 4px; background: rgba(0, 0, 0, .06); color: var(--ink); font-size: 12px; line-height: 1.35; cursor: pointer; }
+.quote b { font-weight: 600; font-size: 11px; color: var(--muted); }
+.quote span { overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
+.stamp { font-size: 64px; line-height: 1.15; padding: 2px 4px; user-select: none; }
+.actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; font-size: 12px; color: var(--muted); }
+.actions button { border: 1px solid var(--line); background: #fff; color: var(--ink); border-radius: 14px; padding: 5px 12px; font-size: 13px; }
+.actions button.danger { border-color: var(--danger); color: var(--danger); }
+.toast { position: absolute; left: 50%; transform: translateX(-50%); top: calc(env(safe-area-inset-top) + 56px); z-index: 5; background: rgba(43, 39, 35, .92); color: #fff; padding: 8px 14px; border-radius: 16px; font-size: 13px; max-width: 90%; text-align: center; }
+.to-bottom { position: absolute; right: 12px; bottom: calc(env(safe-area-inset-bottom) + 66px); z-index: 4; border: 0; background: var(--accent); color: #fff; border-radius: 16px; padding: 6px 12px; font-size: 13px; box-shadow: 0 2px 6px rgba(0, 0, 0, .25); }
+.reply-bar { display: flex; align-items: center; gap: 8px; padding: 6px 12px; border-top: 1px solid var(--line); background: #efe9e0; font-size: 12px; }
+.reply-bar > div { flex: 1; min-width: 0; display: grid; }
+.reply-bar span { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.reply-bar button { border: 0; background: none; font-size: 16px; color: var(--muted); padding: 6px; }
+.stamp-panel { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; padding: 8px 10px; border-top: 1px solid var(--line); background: var(--bg); max-height: 40vh; overflow-y: auto; }
+.stamp-panel button { display: grid; justify-items: center; gap: 0; border: 0; background: #fff; border-radius: 12px; padding: 6px 2px; }
+.stamp-panel button span { font-size: 34px; line-height: 1.2; }
+.stamp-panel button small { font-size: 10px; color: var(--muted); }
+.icon-btn { flex: none; width: 40px; height: 40px; border-radius: 50%; border: 1px solid var(--line); background: #fff; font-size: 20px; padding: 0; }

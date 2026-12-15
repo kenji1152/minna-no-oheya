@@ -2,13 +2,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { RealtimeChannel } from "@supabase/supabase-js";
 import { createBrowserSupabase } from "@/lib/supabase/browser";
-import { RoomController } from "@/lib/room-controller";
+import { RoomController, type Outgoing } from "@/lib/room-controller";
 import { dayKeyJst, formatDayJst, formatTimeJst, MAX_BODY, validateBody } from "@/lib/format";
+import { MSG_COLS } from "@/lib/columns";
+import { STAMPS, stampOf } from "@/lib/stamps";
+import { canRetract, quotePreview, RETRACTED_TEXT } from "@/lib/quote";
+import { firstUnreadSeq, othersReadSeq, readTarget, showRead } from "@/lib/read-state";
 
 export type Person = { id: string; kind: "human" | "agent"; display_name: string; avatar_key: string; status: string; former?: boolean };
-export type Msg = { id: string; seq: number; sender_id: string; body: string; created_at: string; client_message_id: string };
+export type Msg = {
+  id: string; seq: number; sender_id: string; body: string; created_at: string; client_message_id: string;
+  kind: "text" | "stamp"; reply_to_id: string | null; deleted_at: string | null;
+};
+export type ReadRow = { participant_id: string; last_read_seq: number };
 
-const COLS = "id, seq, sender_id, body, created_at, client_message_id";
 // 開いたままの画面が「権限を失ったこと」に気づくまでの上限の目安（表示中のみ。復帰・送信失敗・認証切れでは即時に確認する）。docs/design.md §12.7
 export const ACCESS_CHECK_MS = 10_000;
 const PALETTE = ["#d9822b", "#4a7fb5", "#8a5fb0", "#3f7f5f", "#b5503f", "#6b7b8c"];
@@ -27,6 +34,7 @@ export function Chat(props: {
   meId: string;
   people: Person[];
   initial: Msg[];
+  initialReads: ReadRow[];
   signOutAction: () => Promise<void>;
 }) {
   const { room, meId, people } = props;
@@ -34,9 +42,24 @@ export function Chat(props: {
   const [, force] = useState(0);
   const logRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
+  const [atBottom, setAtBottom] = useState(false); // 最初の位置合わせが終わるまでは「末尾にいる」と見なさない（未読を見る前に既読にしない）
+  const [visible, setVisible] = useState(true);
   const [text, setText] = useState("");
   const [locked, setLocked] = useState(false);
   const lockedRef = useRef(false);
+  const [replyTo, setReplyTo] = useState<Msg | null>(null);
+  const [stampOpen, setStampOpen] = useState(false);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [confirmId, setConfirmId] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [flashId, setFlashId] = useState<string | null>(null);
+  const [reads, setReads] = useState<ReadRow[]>(props.initialReads);
+  const [extra, setExtra] = useState<Record<string, Msg>>({}); // 引用元のうち、いま読み込んでいる範囲の外にあるもの
+  const myRead0 = props.initialReads.find((r) => r.participant_id === meId)?.last_read_seq ?? 0;
+  const [readBase, setReadBase] = useState(myRead0); // 「ここから未読」の基準（画面を開いた時／裏から戻った時の自分の既読位置）
+  const sentReadRef = useRef(myRead0);                // 既読として送った最大の位置
+
+  const flashNotice = useCallback((t: string) => { setNotice(t); setTimeout(() => setNotice((n) => (n === t ? null : n)), 3500); }, []);
 
   // 権限を失った（無効化・退会・取り消し・認証切れ）ときは、表示中の内容を閉じて購読をやめ、この端末のログインも外す。
   // ※ 端末にすでに表示された内容を遠隔で消せるとは約束しない。ここで閉じるのは、この画面が持っている表示と購読だけ。
@@ -59,6 +82,11 @@ export function Chat(props: {
     if (data !== meId) await lock();
   }, [supabase, meId, lock]);
 
+  const fetchReads = useCallback(async () => {
+    const { data, error } = await supabase.from("room_read_state").select("participant_id, last_read_seq").eq("room_id", room.id);
+    if (!error && data) setReads(data as ReadRow[]);
+  }, [supabase, room.id]);
+
   // 送受信の状態はコントローラーが持つ（lib/room-controller.ts）。画面は表示するだけ。
   const ctl = useMemo(
     () =>
@@ -67,8 +95,10 @@ export function Chat(props: {
         newId: () => crypto.randomUUID(),
         wait: (n) => new Promise((r) => setTimeout(r, 400 * n)),
         onChange: () => force((n) => n + 1),
-        rpcSend: async (cmid, body) => {
-          const { data, error } = await supabase.rpc("send_message", { p_room_id: room.id, p_client_message_id: cmid, p_body: body });
+        rpcSend: async (cmid, out: Outgoing) => {
+          const { data, error } = out.kind === "stamp"
+            ? await supabase.rpc("send_stamp", { p_room_id: room.id, p_client_message_id: cmid, p_stamp: out.body, p_reply_to_id: out.replyToId ?? null })
+            : await supabase.rpc("send_message", { p_room_id: room.id, p_client_message_id: cmid, p_body: out.body, p_reply_to_id: out.replyToId ?? null });
           if (error?.code === "42501") void verifyAccess(); // 権限がない（無効化など）: 画面を閉じる判断へ
           if (error || !data) throw error ?? new Error("empty");
           return data as Msg;
@@ -77,12 +107,23 @@ export function Chat(props: {
           const out: Msg[] = [];
           let cursor = after;
           for (;;) {
-            const { data, error } = await supabase.from("messages").select(COLS).eq("room_id", room.id).gt("seq", cursor).order("seq", { ascending: true }).limit(200);
+            const { data, error } = await supabase.from("messages").select(MSG_COLS).eq("room_id", room.id).gt("seq", cursor).order("seq", { ascending: true }).limit(200);
             if (error) throw error;
             out.push(...(data as Msg[]));
             if (!data || data.length < 200) return out;
             cursor = data[data.length - 1].seq;
           }
+        },
+        // 取消は既存の行の変更なので、窓の先頭以降の「取消済みの行」を取り直して反映する
+        fetchRetracted: async (from) => {
+          const { data, error } = await supabase.from("messages").select(MSG_COLS).eq("room_id", room.id).gte("seq", from).not("deleted_at", "is", null).order("seq", { ascending: true }).limit(500);
+          if (error) throw error;
+          return (data ?? []) as Msg[];
+        },
+        fetchRange: async (from, before) => {
+          const { data, error } = await supabase.from("messages").select(MSG_COLS).eq("room_id", room.id).gte("seq", from).lt("seq", before).order("seq", { ascending: true }).limit(1000);
+          if (error) throw error;
+          return (data ?? []) as Msg[];
         },
       }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -106,27 +147,46 @@ export function Chat(props: {
           if (p.room_id !== room.id) return;
           void ctl.notify(Number(p.seq));
         })
+        // 取消: 本文のない合図。取消済みの行を取り直す（取消した本文は、取り直した行には含まれない）
+        .on("broadcast", { event: "message_changed" }, ({ payload }) => {
+          if ((payload as { room_id?: unknown }).room_id !== room.id) return;
+          void ctl.refreshRetracted();
+        })
+        // 既読: 相手が読んだ位置。値は検査してから反映する
+        .on("broadcast", { event: "read_updated" }, ({ payload }) => {
+          const p = payload as { room_id?: unknown; participant_id?: unknown; last_read_seq?: unknown };
+          if (p.room_id !== room.id || typeof p.participant_id !== "string" || typeof p.last_read_seq !== "number") return;
+          const row: ReadRow = { participant_id: p.participant_id, last_read_seq: p.last_read_seq };
+          setReads((rs) => [...rs.filter((r) => r.participant_id !== row.participant_id), row]);
+        })
         .subscribe((status) => {
-          if (status === "SUBSCRIBED") { void verifyAccess(); void ctl.sync(); } // 初回接続・再接続のたびに確認して取り直す
+          if (status === "SUBSCRIBED") { void verifyAccess(); void ctl.sync(); void fetchReads(); } // 初回接続・再接続のたびに確認して取り直す
           if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") { ctl.setSyncError(true); void verifyAccess(); }
         });
     })();
-    const wake = () => { if (document.visibilityState === "visible") { void verifyAccess(); void ctl.sync(); } };
+    const wake = () => {
+      const v = document.visibilityState === "visible";
+      setVisible(v);
+      // 裏から戻ったときは、その時点の自分の既読位置を「未読の基準」にする（離れている間に届いた分に区切りが出る）
+      if (!v) setReadBase(sentReadRef.current);
+      if (v) { void verifyAccess(); void ctl.sync(); void fetchReads(); }
+    };
     const timer = setInterval(() => { if (document.visibilityState === "visible") void verifyAccess(); }, ACCESS_CHECK_MS);
     const { data: sub } = supabase.auth.onAuthStateChange((event) => { if (event === "SIGNED_OUT") void lock(); });
+    const online = () => { if (document.visibilityState === "visible") { void verifyAccess(); void ctl.sync(); void fetchReads(); } };
     document.addEventListener("visibilitychange", wake);
-    window.addEventListener("online", wake);
-    window.addEventListener("pageshow", wake);
+    window.addEventListener("online", online);
+    window.addEventListener("pageshow", online);
     return () => {
       cancelled = true;
       clearInterval(timer);
       sub.subscription.unsubscribe();
       document.removeEventListener("visibilitychange", wake);
-      window.removeEventListener("online", wake);
-      window.removeEventListener("pageshow", wake);
+      window.removeEventListener("online", online);
+      window.removeEventListener("pageshow", online);
       if (channel) void supabase.removeChannel(channel);
     };
-  }, [supabase, room.id, meId, ctl, verifyAccess, lock]);
+  }, [supabase, room.id, meId, ctl, verifyAccess, lock, fetchReads]);
 
   // キーボードで送信欄が隠れないよう、見えている高さに合わせる（iOSはvisualViewportだけが縮む）。
   useEffect(() => {
@@ -146,10 +206,63 @@ export function Chat(props: {
   const shown = snap.visible;
   const livePending = snap.pending;
 
-  // 最新の投稿から開く。末尾付近にいる間だけ自動で追従する。
+  // 末尾にいるか（既読を送る条件）と、末尾付近にいる間だけの自動追従
+  const measure = useCallback(() => {
+    const el = logRef.current;
+    if (!el) return;
+    const near = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    stickRef.current = near;
+    setAtBottom(near);
+  }, []);
+
+  // 最新の投稿から開く。ただし「まだ読んでいない投稿」があれば、その手前（「ここから未読」）へ移る。
+  const firstUnread = firstUnreadSeq(shown, meId, readBase);
+  const positionedRef = useRef(false);
   useEffect(() => {
-    if (stickRef.current) logRef.current?.scrollTo({ top: logRef.current.scrollHeight });
+    if (stickRef.current && positionedRef.current) logRef.current?.scrollTo({ top: logRef.current.scrollHeight });
   }, [shown.length, livePending.length]);
+  useEffect(() => {
+    if (positionedRef.current) return;
+    positionedRef.current = true;
+    const el = logRef.current;
+    if (!el) return;
+    const d = el.querySelector<HTMLElement>('[data-testid="unread-divider"]');
+    if (d) {
+      stickRef.current = false;
+      el.scrollTop = Math.max(0, d.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop - 8);
+    } else {
+      el.scrollTo({ top: el.scrollHeight });
+    }
+    measure();
+  }, [measure]);
+
+  // 既読: 画面が見えていて、末尾まで来ていて、確認できた連続位置が新しいときだけ送る（抜けの先は読んだことにしない）
+  useEffect(() => {
+    if (locked) return;
+    const target = readTarget({ visible, atBottom, lastContiguous: snap.lastContiguous, sent: sentReadRef.current });
+    if (target === null) return;
+    const prev = sentReadRef.current;
+    sentReadRef.current = target;
+    void supabase.rpc("mark_read", { p_room_id: room.id, p_seq: target }).then(({ error }) => {
+      if (error) { sentReadRef.current = Math.min(sentReadRef.current, prev); if (error.code === "42501") void verifyAccess(); }
+    });
+  }, [visible, atBottom, snap.lastContiguous, locked, supabase, room.id, verifyAccess]);
+
+  // 引用元が、いま読み込んでいる範囲の外にあるときは、その行だけ取りに行く（RLS付き）
+  const loadedById = useMemo(() => new Map(shown.map((m) => [m.id, m])), [shown]);
+  useEffect(() => {
+    const want = new Set<string>();
+    for (const m of shown) if (m.reply_to_id && !loadedById.has(m.reply_to_id) && !extra[m.reply_to_id]) want.add(m.reply_to_id);
+    for (const p of livePending) { const id = p.out.replyToId; if (id && !loadedById.has(id) && !extra[id]) want.add(id); }
+    if (want.size === 0) return;
+    let off = false;
+    void supabase.from("messages").select(MSG_COLS).eq("room_id", room.id).in("id", [...want]).then(({ data }) => {
+      if (off || !data) return;
+      setExtra((e) => ({ ...e, ...Object.fromEntries((data as Msg[]).map((m) => [m.id, m])) }));
+    });
+    return () => { off = true; };
+  }, [shown, livePending, loadedById, extra, supabase, room.id]);
+  const lookup = (id: string): Msg | undefined => loadedById.get(id) ?? extra[id];
 
   const taRef = useRef<HTMLTextAreaElement>(null);
   useEffect(() => { if (text === "" && taRef.current) taRef.current.style.height = "auto"; }, [text]);
@@ -159,9 +272,46 @@ export function Chat(props: {
   const submit = () => {
     if (!canSend) return;
     const body = text;
-    setText("");
+    const out: Outgoing = { kind: "text", body, replyToId: replyTo?.id ?? null };
+    setText(""); setReplyTo(null); setStampOpen(false);
     stickRef.current = true;
-    void ctl.send(body);
+    void ctl.send(out);
+  };
+  const sendStamp = (key: string) => {
+    const out: Outgoing = { kind: "stamp", body: key, replyToId: replyTo?.id ?? null };
+    setReplyTo(null); setStampOpen(false);
+    stickRef.current = true;
+    void ctl.send(out);
+  };
+  const startReply = (m: Msg) => { setReplyTo(m); setSelectedId(null); setConfirmId(null); setStampOpen(false); taRef.current?.focus(); };
+
+  const retract = async (m: Msg) => {
+    setConfirmId(null); setSelectedId(null);
+    const { data, error } = await supabase.rpc("retract_message", { p_room_id: room.id, p_message_id: m.id });
+    if (error || !data) {
+      if (error?.code === "42501") void verifyAccess();
+      flashNotice(/24 hours/.test(error?.message ?? "") ? "送信から24時間をすぎたので、取り消せません" : "取り消せませんでした。通信を確かめてもう一度お試しください");
+      return;
+    }
+    ctl.applyRetracted(data as Msg);
+    if (replyTo?.id === m.id) setReplyTo(null);
+  };
+
+  // 引用を押すと元の投稿へ移る。読み込み範囲より古ければ、その分を取り込んでから移る。
+  const jumpTo = async (id: string) => {
+    let el = logRef.current?.querySelector<HTMLElement>(`[data-mid="${CSS.escape(id)}"]`);
+    if (!el) {
+      const src = lookup(id);
+      if (!src || !(await ctl.loadFrom(src.seq))) { flashNotice("元の投稿を読み込めませんでした"); return; }
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      el = logRef.current?.querySelector<HTMLElement>(`[data-mid="${CSS.escape(id)}"]`);
+    }
+    if (!el) { flashNotice("元の投稿を読み込めませんでした"); return; }
+    stickRef.current = false;
+    el.scrollIntoView({ block: "center" });
+    setFlashId(id);
+    setTimeout(() => setFlashId((f) => (f === id ? null : f)), 1400);
+    measure();
   };
 
   if (locked) {
@@ -175,6 +325,38 @@ export function Chat(props: {
       </main>
     );
   }
+
+  const othersSeq = othersReadSeq(reads, meId);
+  const now = Date.now();
+  const quoteView = (id: string | null | undefined) => {
+    if (!id) return null;
+    const src = lookup(id);
+    const who = src ? byId.get(src.sender_id)?.display_name ?? "不明" : "";
+    return (
+      <button type="button" className="quote" data-testid="quote" onClick={(e) => { e.stopPropagation(); void jumpTo(id); }} aria-label="元の投稿へ移動">
+        {who && <b>{who}</b>}
+        <span>{quotePreview(src)}</span>
+      </button>
+    );
+  };
+  const content = (m: { kind: string; body: string; deleted_at?: string | null; reply_to_id?: string | null }, replyId: string | null | undefined) => {
+    if (m.deleted_at) return <div className="bubble retracted" data-testid="retracted">{RETRACTED_TEXT}</div>;
+    if (m.kind === "stamp") {
+      const st = stampOf(m.body);
+      return (
+        <>
+          {quoteView(replyId)}
+          <div className="stamp" data-testid="stamp" role="img" aria-label={st?.label ?? "スタンプ"}>{st?.emoji ?? "❔"}</div>
+        </>
+      );
+    }
+    return (
+      <div className="bubble">
+        {quoteView(replyId)}
+        {m.body}
+      </div>
+    );
+  };
 
   let lastDay = "";
   const items = shown.map((m) => ({ key: m.id, m }));
@@ -200,34 +382,55 @@ export function Chat(props: {
           <button onClick={() => void ctl.sync()}>再読み込み</button>
         </div>
       )}
+      {notice && <div className="toast" role="status" data-testid="toast">{notice}</div>}
       <div
         className="log"
         data-testid="chat-log"
         ref={logRef}
-        onScroll={(e) => { const el = e.currentTarget; stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80; }}
+        onScroll={measure}
+        onClick={() => { setSelectedId(null); setConfirmId(null); }}
       >
         {items.map(({ key, m }) => {
           const k = dayKeyJst(m.created_at);
           const sep = k !== lastDay ? (lastDay = k, <div className="day" key={`d${k}`}>{formatDayJst(m.created_at)}</div>) : null;
           const mine = m.sender_id === meId;
           const p = byId.get(m.sender_id);
+          const selected = selectedId === m.id;
+          const mayRetract = canRetract(m, meId, now);
           return (
             <div key={key}>
               {sep}
-              <div className={`row ${mine ? "me" : ""}`}>
+              {firstUnread === m.seq && <div className="unread-divider" data-testid="unread-divider" role="separator">ここから未読</div>}
+              <div className={`row ${mine ? "me" : ""}${flashId === m.id ? " flash" : ""}`} data-mid={m.id} data-seq={m.seq}>
                 {!mine && p && <Avatar p={p} />}
-                <div className="bubble-wrap">
+                <div className="bubble-wrap" onClick={(e) => { e.stopPropagation(); if (!m.deleted_at) { setSelectedId(selected ? null : m.id); setConfirmId(null); } }}>
                   {!mine && <span className="who">{p?.display_name ?? "不明"}</span>}
-                  <div className="bubble">{m.body}</div>
+                  {content(m, m.reply_to_id)}
+                  {selected && (
+                    <div className="actions" data-testid="msg-actions" onClick={(e) => e.stopPropagation()}>
+                      <button type="button" data-testid="act-reply" onClick={() => startReply(m)}>返信</button>
+                      {mine && mayRetract && confirmId !== m.id && <button type="button" data-testid="act-retract" onClick={() => setConfirmId(m.id)}>送信取消</button>}
+                      {confirmId === m.id && (
+                        <>
+                          <span>取り消しますか？</span>
+                          <button type="button" className="danger" data-testid="act-retract-confirm" onClick={() => void retract(m)}>取り消す</button>
+                          <button type="button" onClick={() => setConfirmId(null)}>やめる</button>
+                        </>
+                      )}
+                    </div>
+                  )}
                 </div>
-                <span className="meta">{formatTimeJst(m.created_at)}</span>
+                <span className="meta">
+                  {showRead(m, meId, othersSeq) && <span className="read" data-testid="read-mark">既読<br /></span>}
+                  {formatTimeJst(m.created_at)}
+                </span>
               </div>
             </div>
           );
         })}
         {livePending.map((p) => (
           <div className="row me" key={p.cmid}>
-            <div className="bubble-wrap"><div className="bubble">{p.body}</div></div>
+            <div className="bubble-wrap">{content({ kind: p.out.kind, body: p.out.body }, p.out.replyToId)}</div>
             <span className="meta">
               {p.status === "sending" ? "送信中…" : p.status === "sent" ? "送信済み・同期待ち" : (
                 <><span className="fail">送信失敗</span> <button onClick={() => void ctl.retry(p.cmid)}>再試行</button></>
@@ -236,8 +439,32 @@ export function Chat(props: {
           </div>
         ))}
       </div>
+      {!atBottom && (
+        <button type="button" className="to-bottom" data-testid="to-bottom" onClick={() => { stickRef.current = true; logRef.current?.scrollTo({ top: logRef.current.scrollHeight, behavior: "smooth" }); }}>
+          ↓ 最新へ
+        </button>
+      )}
       {state === "too_long" && <div className="count over" role="status">{[...text].length}/{MAX_BODY}</div>}
+      {replyTo && (
+        <div className="reply-bar" data-testid="reply-bar">
+          <div>
+            <b>{byId.get(replyTo.sender_id)?.display_name ?? "不明"}</b>に返信
+            <span>{quotePreview(replyTo)}</span>
+          </div>
+          <button type="button" aria-label="返信をやめる" data-testid="reply-cancel" onClick={() => setReplyTo(null)}>✕</button>
+        </div>
+      )}
+      {stampOpen && (
+        <div className="stamp-panel" data-testid="stamp-panel" role="group" aria-label="スタンプ">
+          {STAMPS.map((s) => (
+            <button type="button" key={s.key} data-testid={`stamp-${s.key}`} aria-label={s.label} onClick={() => sendStamp(s.key)}>
+              <span>{s.emoji}</span><small>{s.label}</small>
+            </button>
+          ))}
+        </div>
+      )}
       <div className="composer">
+        <button type="button" className="icon-btn" data-testid="stamp-btn" aria-label="スタンプ" aria-expanded={stampOpen} onClick={() => setStampOpen((v) => !v)}>🙂</button>
         <textarea
           ref={taRef}
           value={text}
