@@ -38,6 +38,8 @@ export async function startSimBackend({ db, users, secret = crypto.randomBytes(3
   const now = () => Math.floor(Date.now() / 1000);
   const anonKey = signJwt(secret, { role: "anon", iss: "sim", iat: now(), exp: now() + 86400 });
   const log = [];
+  const files = new Map(); // ファイル本体（メモリ）。キー: <bucket>/<name>
+  const readBodyBuf = (req) => new Promise((r) => { const a = []; req.on("data", (d) => a.push(d)); req.on("end", () => r(Buffer.concat(a))); });
 
   const session = (u) => {
     const exp = now() + 3600;
@@ -128,6 +130,44 @@ export async function startSimBackend({ db, users, secret = crypto.randomBytes(3
           return send(res, 200, rows);
         } catch (e) { return pgError(res, e); } finally { client.release(); }
       }
+      // ---------------- Storage（代役）: 権限は本物の storage.objects のRLSで判断。サイズ・MIMEの上限は storage-api の代わりにここで強制する
+      const st = url.pathname.match(/^\/storage\/v1\/object\/([a-z0-9-]+)(?:\/(.*))?$/);
+      if (st) {
+        const w = who(req), bucket = st[1], name = decodeURIComponent(st[2] ?? "");
+        const client = await pool.connect();
+        const as = (fn) => asUser(client, { role: w.role, sub: w.sub }, fn);
+        try {
+          if (req.method === "POST") {
+            const buf = await readBodyBuf(req);
+            const part = parseMultipartFile(buf, req.headers["content-type"] ?? "");
+            if (!part) return send(res, 400, { statusCode: "400", error: "Bad Request", message: "no file" });
+            const b = (await client.query("select file_size_limit, allowed_mime_types from storage.buckets where id=$1", [bucket])).rows[0];
+            if (!b) return send(res, 404, { statusCode: "404", error: "Bucket not found", message: "Bucket not found" });
+            if (b.file_size_limit && part.data.length > Number(b.file_size_limit)) return send(res, 413, { statusCode: "413", error: "Payload too large", message: "The object exceeded the maximum allowed size" });
+            if (b.allowed_mime_types && !b.allowed_mime_types.includes(part.type)) return send(res, 415, { statusCode: "415", error: "invalid_mime_type", message: `mime type ${part.type} is not supported` });
+            try {
+              await as((c) => c.query("insert into storage.objects (bucket_id, name, metadata) values ($1,$2,$3)", [bucket, name, JSON.stringify({ size: part.data.length, mimetype: part.type })]));
+            } catch (e) { return send(res, 403, { statusCode: "403", error: "Unauthorized", message: e.message }); }
+            files.set(`${bucket}/${name}`, part.data);
+            return send(res, 200, { Id: crypto.randomUUID(), Key: `${bucket}/${name}` });
+          }
+          if (req.method === "GET") {
+            const rows = await as((c) => c.query("select metadata from storage.objects where bucket_id=$1 and name=$2", [bucket, name]).then((r) => r.rows));
+            const data = files.get(`${bucket}/${name}`);
+            if (!rows.length || !data) return send(res, 400, { statusCode: "404", error: "not_found", message: "Object not found" });
+            res.writeHead(200, { "content-type": rows[0].metadata.mimetype, ...cors }); return res.end(data);
+          }
+          if (req.method === "DELETE" && !name) {
+            const { prefixes = [] } = JSON.parse((await readBody(req)) || "{}");
+            const out = [];
+            for (const n of prefixes) {
+              const r = await as((c) => c.query("delete from storage.objects where bucket_id=$1 and name=$2 returning name", [bucket, n]).then((x) => x.rows));
+              for (const x of r) { files.delete(`${bucket}/${x.name}`); out.push({ name: x.name, bucket_id: bucket }); }
+            }
+            return send(res, 200, out);
+          }
+        } catch (e) { return pgError(res, e); } finally { client.release(); }
+      }
       send(res, 404, { message: "not found" });
     } catch (e) { log.push(String(e)); send(res, 500, { message: String(e.message) }); }
   });
@@ -209,6 +249,24 @@ export async function startSimBackend({ db, users, secret = crypto.randomBytes(3
       await pool.end();
     },
   };
+}
+
+/** multipart/form-data から、ファイルの部分（本体とContent-Type）だけを取り出す。 */
+function parseMultipartFile(buf, contentType) {
+  const m = contentType.match(/boundary=(?:"([^"]+)"|([^;]+))/);
+  if (!m) return null;
+  const sep = Buffer.from(`--${m[1] ?? m[2]}`);
+  let pos = buf.indexOf(sep), found = null;
+  while (pos !== -1) {
+    const next = buf.indexOf(sep, pos + sep.length);
+    if (next === -1) break;
+    const part = buf.subarray(pos + sep.length + 2, next - 2); // 先頭のCRLFと末尾のCRLFを除く
+    const hEnd = part.indexOf("\r\n\r\n");
+    const head = part.subarray(0, hEnd).toString();
+    if (/filename=/i.test(head)) found = { type: (head.match(/content-type:\s*([^\r\n]+)/i) ?? [])[1]?.trim() ?? "application/octet-stream", data: part.subarray(hEnd + 4) };
+    pos = next;
+  }
+  return found;
 }
 
 async function poolConfig(db) {

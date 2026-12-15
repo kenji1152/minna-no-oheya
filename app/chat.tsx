@@ -6,13 +6,14 @@ import { RoomController, type Outgoing } from "@/lib/room-controller";
 import { dayKeyJst, formatDayJst, formatTimeJst, MAX_BODY, validateBody } from "@/lib/format";
 import { MSG_COLS } from "@/lib/columns";
 import { STAMPS, stampOf } from "@/lib/stamps";
+import { checkImage, IMAGE_BUCKET, IMAGE_ERROR_TEXT, imagePath } from "@/lib/image";
 import { canRetract, quotePreview, RETRACTED_TEXT } from "@/lib/quote";
 import { firstUnreadSeq, othersReadSeq, readTarget, showRead } from "@/lib/read-state";
 
 export type Person = { id: string; kind: "human" | "agent"; display_name: string; avatar_key: string; status: string; former?: boolean };
 export type Msg = {
   id: string; seq: number; sender_id: string; body: string; created_at: string; client_message_id: string;
-  kind: "text" | "stamp"; reply_to_id: string | null; deleted_at: string | null;
+  kind: "text" | "stamp" | "image"; reply_to_id: string | null; deleted_at: string | null; image_path: string | null;
 };
 export type ReadRow = { participant_id: string; last_read_seq: number };
 
@@ -27,6 +28,24 @@ function Avatar({ p, small }: { p: Person; small?: boolean }) {
       {[...p.display_name][0]}
     </div>
   );
+}
+
+// 画像は非公開の置き場から、ログイン中の自分の権限でダウンロードして表示する（長く使える公開URLは作らない）。
+function ChatImage({ path, download }: { path: string; download: (p: string) => Promise<Blob | null> }) {
+  const [url, setUrl] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    let off = false; let made: string | null = null;
+    void download(path).then((b) => {
+      if (off) return;
+      if (!b) { setFailed(true); return; }
+      made = URL.createObjectURL(b); setUrl(made);
+    });
+    return () => { off = true; if (made) URL.revokeObjectURL(made); };
+  }, [path, download]);
+  if (failed) return <div className="bubble retracted" data-testid="image-failed">写真を表示できません</div>;
+  // eslint-disable-next-line @next/next/no-img-element
+  return url ? <img className="chat-image" data-testid="chat-image" src={url} alt="送られた写真" /> : <div className="chat-image loading" data-testid="image-loading">写真を読み込み中…</div>;
 }
 
 export function Chat(props: {
@@ -87,6 +106,26 @@ export function Chat(props: {
     if (!error && data) setReads(data as ReadRow[]);
   }, [supabase, room.id]);
 
+  const downloadImage = useCallback(async (path: string) => {
+    const { data, error } = await supabase.storage.from(IMAGE_BUCKET).download(path);
+    return error || !data ? null : data;
+  }, [supabase]);
+
+  // 取り消した画像の実ファイルを消す（送信者本人の権限）。消えたことをDBが確かめてから宿題を外す。失敗しても次回の起動で再試行する。
+  const purgeRef = useRef(false);
+  const purgeImages = useCallback(async () => {
+    if (purgeRef.current) return;
+    purgeRef.current = true;
+    try {
+      const { data } = await supabase.from("image_purge_queue").select("path").limit(50);
+      const paths = ((data ?? []) as { path: string }[]).map((r) => r.path);
+      if (paths.length === 0) return;
+      await supabase.storage.from(IMAGE_BUCKET).remove(paths);
+      for (const p of paths) await supabase.rpc("confirm_image_purged", { p_path: p });
+    } catch { /* 次回やり直す */ } finally { purgeRef.current = false; }
+  }, [supabase]);
+  useEffect(() => { void purgeImages(); }, [purgeImages]);
+
   // 送受信の状態はコントローラーが持つ（lib/room-controller.ts）。画面は表示するだけ。
   const ctl = useMemo(
     () =>
@@ -96,7 +135,9 @@ export function Chat(props: {
         wait: (n) => new Promise((r) => setTimeout(r, 400 * n)),
         onChange: () => force((n) => n + 1),
         rpcSend: async (cmid, out: Outgoing) => {
-          const { data, error } = out.kind === "stamp"
+          const { data, error } = out.kind === "image"
+            ? await supabase.rpc("send_image", { p_room_id: room.id, p_client_message_id: cmid, p_path: out.imagePath, p_reply_to_id: out.replyToId ?? null })
+            : out.kind === "stamp"
             ? await supabase.rpc("send_stamp", { p_room_id: room.id, p_client_message_id: cmid, p_stamp: out.body, p_reply_to_id: out.replyToId ?? null })
             : await supabase.rpc("send_message", { p_room_id: room.id, p_client_message_id: cmid, p_body: out.body, p_reply_to_id: out.replyToId ?? null });
           if (error?.code === "42501") void verifyAccess(); // 権限がない（無効化など）: 画面を閉じる判断へ
@@ -283,6 +324,24 @@ export function Chat(props: {
     stickRef.current = true;
     void ctl.send(out);
   };
+  const fileRef = useRef<HTMLInputElement>(null);
+  const [uploading, setUploading] = useState(false);
+  const pickImage = async (file: File | undefined) => {
+    if (!file) return;
+    const head = new Uint8Array(await file.slice(0, 16).arrayBuffer());
+    const chk = checkImage(file.size, head);
+    if (!chk.ok) { flashNotice(IMAGE_ERROR_TEXT[chk.reason]); return; }
+    setUploading(true);
+    try {
+      const path = imagePath(room.id, meId, crypto.randomUUID(), chk.ext);
+      const { error } = await supabase.storage.from(IMAGE_BUCKET).upload(path, new Blob([file], { type: chk.mime }), { contentType: chk.mime, upsert: false }) // 申告ではなく中身で判定した種類で送る;
+      if (error) { flashNotice("写真を送れませんでした。通信を確かめてもう一度お試しください"); return; }
+      const out: Outgoing = { kind: "image", body: "", imagePath: path, replyToId: replyTo?.id ?? null };
+      setReplyTo(null); setStampOpen(false);
+      stickRef.current = true;
+      void ctl.send(out);
+    } finally { setUploading(false); if (fileRef.current) fileRef.current.value = ""; }
+  };
   const startReply = (m: Msg) => { setReplyTo(m); setSelectedId(null); setConfirmId(null); setStampOpen(false); taRef.current?.focus(); };
 
   const retract = async (m: Msg) => {
@@ -295,6 +354,7 @@ export function Chat(props: {
     }
     ctl.applyRetracted(data as Msg);
     if (replyTo?.id === m.id) setReplyTo(null);
+    if (m.kind === "image") void purgeImages();
   };
 
   // 引用を押すと元の投稿へ移る。読み込み範囲より古ければ、その分を取り込んでから移る。
@@ -339,7 +399,15 @@ export function Chat(props: {
       </button>
     );
   };
-  const content = (m: { kind: string; body: string; deleted_at?: string | null; reply_to_id?: string | null }, replyId: string | null | undefined) => {
+  const content = (m: { kind: string; body: string; deleted_at?: string | null; image_path?: string | null }, replyId: string | null | undefined) => {
+    if (m.kind === "image" && !m.deleted_at && m.image_path) {
+      return (
+        <>
+          {quoteView(replyId)}
+          <ChatImage path={m.image_path} download={downloadImage} />
+        </>
+      );
+    }
     if (m.deleted_at) return <div className="bubble retracted" data-testid="retracted">{RETRACTED_TEXT}</div>;
     if (m.kind === "stamp") {
       const st = stampOf(m.body);
@@ -430,7 +498,7 @@ export function Chat(props: {
         })}
         {livePending.map((p) => (
           <div className="row me" key={p.cmid}>
-            <div className="bubble-wrap">{content({ kind: p.out.kind, body: p.out.body }, p.out.replyToId)}</div>
+            <div className="bubble-wrap">{content({ kind: p.out.kind, body: p.out.body, image_path: p.out.imagePath }, p.out.replyToId)}</div>
             <span className="meta">
               {p.status === "sending" ? "送信中…" : p.status === "sent" ? "送信済み・同期待ち" : (
                 <><span className="fail">送信失敗</span> <button onClick={() => void ctl.retry(p.cmid)}>再試行</button></>
@@ -464,6 +532,8 @@ export function Chat(props: {
         </div>
       )}
       <div className="composer">
+        <input ref={fileRef} type="file" hidden data-testid="image-input" accept="image/jpeg,image/png,image/webp" onChange={(e) => void pickImage(e.target.files?.[0])} />
+        <button type="button" className="icon-btn" data-testid="image-btn" aria-label="写真を送る" disabled={uploading} onClick={() => fileRef.current?.click()}>📷</button>
         <button type="button" className="icon-btn" data-testid="stamp-btn" aria-label="スタンプ" aria-expanded={stampOpen} onClick={() => setStampOpen((v) => !v)}>🙂</button>
         <textarea
           ref={taRef}

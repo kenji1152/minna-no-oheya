@@ -8,6 +8,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { createTestDb, seedFixture } from "../db/harness.mjs";
 import { startSimBackend } from "./sim-backend.mjs";
+import { makePng, fakeGifHead, fakeSvg } from "../fixtures/fake-image.mjs";
 import { buildIsolated, cleanup, freePort, prepareIsolatedApp, startIsolated } from "../proxy/isolated-app.mjs";
 
 let playwright = null;
@@ -214,4 +215,38 @@ test("無効化: 開いたままの画面は閉じ、無効化の後の投稿・
   assert.ok(!(await b.page.content()).includes(secret));
   const n = (await db.setup.query("select count(*)::int n from public.room_read_state where participant_id=$1 and updated_at > now() - interval '1 second'", [f.pB])).rows[0].n;
   assert.equal(n, 0);
+  await db.setup.query("select public.admin_reactivate_member($1,$2)", [f.pB, f.roomA]); // 後続のテストのため戻す
+});
+
+test("画像: 選んだ写真が相手の画面に出る。GIF・SVG・5MB超は送れない。取り消すと双方から消え、実ファイルも消える", { skip }, async () => {
+  const a = await login(users[0]), b = await login(users[1]);
+  const png = makePng(40, 30);
+  await a.page.locator('[data-testid="image-input"]').setInputFiles({ name: "なんでもない.png", mimeType: "image/png", buffer: png });
+  await a.page.waitForSelector('[data-testid="chat-image"]', { timeout: 10000 });
+  await b.page.waitForSelector('[data-testid="chat-image"]', { timeout: 10000 });
+  assert.ok(await b.page.locator('[data-testid="chat-image"]').first().evaluate((i) => i.naturalWidth === 40 && i.naturalHeight === 30), "相手の画面で、画像が実際に表示されている");
+  const row = (await db.setup.query("select kind, body, image_path from public.messages where kind='image' order by seq desc limit 1")).rows[0];
+  assert.equal(row.body, ""); assert.match(row.image_path, new RegExp(`^${f.roomA}/${f.pA}/`));
+  // 送れないもの
+  for (const [name, mimeType, buffer, re] of [
+    ["x.gif", "image/gif", fakeGifHead(), /JPEG・PNG・WebP/],
+    ["x.png", "image/png", fakeSvg(), /JPEG・PNG・WebP/], // 拡張子・申告がPNGでも、中身がSVGなら拒否
+    ["big.png", "image/png", Buffer.concat([png, Buffer.alloc(5 * 1024 * 1024)]), /5MB/],
+  ]) {
+    const before = (await db.setup.query("select count(*)::int n from storage.objects")).rows[0].n;
+    await a.page.locator('[data-testid="image-input"]').setInputFiles({ name, mimeType, buffer });
+    await a.page.locator('[data-testid="toast"]').filter({ hasText: re }).waitFor({ timeout: 5000 });
+    assert.equal((await db.setup.query("select count(*)::int n from storage.objects")).rows[0].n, before, `${name}: アップロードされない`);
+  }
+  // 取消
+  await a.page.locator('[data-testid="chat-image"]').first().click();
+  await a.page.locator('[data-testid="act-retract"]').click();
+  await a.page.locator('[data-testid="act-retract-confirm"]').click();
+  await a.page.waitForFunction(() => document.querySelectorAll('[data-testid="chat-image"]').length === 0, null, { timeout: 8000 });
+  await b.page.waitForFunction(() => document.querySelectorAll('[data-testid="chat-image"]').length === 0, null, { timeout: 8000 });
+  const t0 = Date.now();
+  while (Date.now() - t0 < 8000 && (await db.setup.query("select 1 from storage.objects where name=$1", [row.image_path])).rowCount) await sleep(150);
+  assert.equal((await db.setup.query("select 1 from storage.objects where name=$1", [row.image_path])).rowCount, 0, "実ファイルが消えた");
+  while (Date.now() - t0 < 8000 && (await db.setup.query("select 1 from public.image_purge_queue where path=$1", [row.image_path])).rowCount) await sleep(150);
+  assert.equal((await db.setup.query("select 1 from public.image_purge_queue where path=$1", [row.image_path])).rowCount, 0, "消したことが確認されて宿題が外れた");
 });
