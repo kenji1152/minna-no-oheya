@@ -5,7 +5,7 @@ import { createBrowserSupabase } from "@/lib/supabase/browser";
 import { RoomController } from "@/lib/room-controller";
 import { dayKeyJst, formatDayJst, formatTimeJst, MAX_BODY, validateBody } from "@/lib/format";
 
-export type Person = { id: string; kind: "human" | "agent"; display_name: string; avatar_key: string; status: string };
+export type Person = { id: string; kind: "human" | "agent"; display_name: string; avatar_key: string; status: string; former?: boolean };
 export type Msg = { id: string; seq: number; sender_id: string; body: string; created_at: string; client_message_id: string };
 
 const COLS = "id, seq, sender_id, body, created_at, client_message_id";
@@ -186,7 +186,7 @@ export function Chat(props: {
         <form action={props.signOutAction}><button className="link" type="submit">ログアウト</button></form>
       </header>
       <div className="members" aria-label="メンバー">
-        {people.map((p) => (
+        {people.filter((p) => !p.former).map((p) => (
           <div className="member" key={p.id}>
             <Avatar p={p} small />
             <span>{p.display_name}</span>

@@ -302,3 +302,41 @@ test("片付け: 無効化した人だけ結びつけを外せる。認証ユー
   assert.equal((await db.setup.query("select auth_user_id from public.participants where id=$1", [r.inv.participant_id])).rows[0].auth_user_id, null);
   await denied(rpc("admin_reactivate_member", [r.inv.participant_id, room]), /no auth account/);
 });
+
+// ---------------------------------------------------------------- 過去の投稿者のプロフィール（Codex指摘の修正）
+test("無効化・退会した投稿者: 残った有効メンバーには名前とアイコンだけが見え、本人・部外者・未投稿者には何も戻らない", async () => {
+  const r = await db.setup.query("insert into public.rooms (id, name) values ($1,'プロフィール部屋') returning id", [randomUUID()]);
+  const rm = r.rows[0].id;
+  const mk = (name) => active({ room: rm, name });
+  const keep = await mk("のこる人"), gone = await mk("無効にする人"), left = await mk("退会する人"), quiet = await mk("投稿しない人");
+  const post = (au, body) => asUser(db.setup, { sub: au }, (c) => c.query("select * from public.send_message($1,$2,$3)", [rm, randomUUID(), body]));
+  await post(gone.au, "無効化前の投稿"); await post(left.au, "退会前の投稿"); await post(keep.au, "のこる人の投稿");
+  await rpc("admin_deactivate_member", [gone.inv.participant_id, "revoked"]);
+  await rpc("admin_deactivate_member", [left.inv.participant_id, "left"]);
+  await rpc("admin_deactivate_member", [quiet.inv.participant_id, "revoked"]);
+
+  const profiles = (au) => asUser(db.setup, { sub: au }, (c) => c.query("select * from public.room_author_profiles order by display_name").then((x) => x.rows));
+  const rows = await profiles(keep.au);
+  const byId = new Map(rows.map((x) => [x.id, x]));
+  assert.equal(byId.get(gone.inv.participant_id)?.display_name, "無効にする人", "無効化した投稿者の名前が残る");
+  assert.equal(byId.get(left.inv.participant_id)?.display_name, "退会する人", "退会した投稿者の名前が残る");
+  assert.ok(byId.has(gone.inv.participant_id) && "avatar_key" in rows[0], "アイコンの鍵も返る");
+  assert.ok(!byId.has(quiet.inv.participant_id), "一度も投稿していない無効化済みの人は含まれない");
+  assert.deepEqual(Object.keys(rows[0]).sort(), ["avatar_key", "display_name", "id"], "名前・アイコン・IDだけ（状態・種別・認証ユーザーIDは返らない）");
+  // participants本体は広がっていない: 無効化した人の行は直接は読めない
+  const direct = await asUser(db.setup, { sub: keep.au }, (c) => c.query("select id from public.participants where id=$1", [gone.inv.participant_id]).then((x) => x.rows.length));
+  assert.equal(direct, 0, "participantsの権限は戻していない");
+  await assert.rejects(asUser(db.setup, { sub: keep.au }, (c) => c.query("select auth_user_id, status from public.room_author_profiles")), /does not exist/);
+
+  // 無効化された本人・退会した本人・部外者・anon には何も見えず、履歴・送信・購読も戻らない
+  for (const [label, who] of [["無効化された本人", gone], ["退会した本人", left], ["投稿しない無効化済み", quiet]]) {
+    assert.equal((await profiles(who.au)).length, 0, `${label}にプロフィールは見えない`);
+    closed(await view(who.au, who.inv.participant_id, rm), label);
+  }
+  const quietRoom = (await db.setup.query("insert into public.rooms (id, name) values ($1,'空の別部屋') returning id", [randomUUID()])).rows[0].id;
+  const outsider = await active({ room: quietRoom, name: "部外者" });
+  assert.equal((await profiles(outsider.au)).length, 0, "別の部屋の人には見えない");
+  const sameRoomOnly = (await profiles(outsider.au)).some((x) => x.id === gone.inv.participant_id);
+  assert.equal(sameRoomOnly, false);
+  await denied(asUser(db.setup, { role: "anon" }, (c) => c.query("select * from public.room_author_profiles")));
+});

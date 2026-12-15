@@ -40,10 +40,10 @@ export async function makeRoom(admin, name = "検証部屋") {
 }
 
 /** 架空の人を招待→有効化まで進める（使い捨てのパスワードはメモリだけに持つ）。 */
-export async function invitedActive(admin, roomId, label, { activate = true } = {}) {
+export async function invitedActive(admin, roomId, label, { activate = true, displayName = label } = {}) {
   let password;
   const email = `${label}-${randomUUID().slice(0, 6)}@example.test`;
-  const r = await inviteHuman(admin, { roomId, handle: `${label}-${randomUUID().slice(0, 6)}`, displayName: label, email }, (x) => { password = x.password; });
+  const r = await inviteHuman(admin, { roomId, handle: `${label}-${randomUUID().slice(0, 6)}`, displayName, email }, (x) => { password = x.password; });
   if (activate) await activateInvitation(admin, r.invitationId);
   return { ...r, email, password, label };
 }

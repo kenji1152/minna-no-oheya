@@ -10,7 +10,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { deactivateMember, reactivateMember } from "../../scripts/admin-lib.mjs";
 import { buildIsolated, cleanup, freePort, prepareIsolatedApp, startIsolated } from "../proxy/isolated-app.mjs";
-import { adminClient, invitedActive, keys, makeRoom, saveResult, sleep } from "./helpers.mjs";
+import { adminClient, invitedActive, keys, makeRoom, saveResult, signedIn, sleep } from "./helpers.mjs";
 
 let playwright = null;
 try { playwright = createRequire(import.meta.url)("playwright"); } catch { /* skip */ }
@@ -189,6 +189,48 @@ test("ログアウト後: 戻る・再読み込みで会話が再表示されな
   assert.ok(await waitText(a.page, body, 8000), "再ログイン後は履歴が読める");
   result.logout = { backShowsConversation: false, reloadRedirectsToLogin: true, noStoreHeader: true, webStorageClean: true, cacheStorage: "empty", serviceWorkers: 0, relogin: "ok" };
   await a.ctx.close();
+});
+
+test("過去の投稿者を無効化・退会しても、残ったメンバーが開き直すと名前が残る。無効化された本人・部外者にはプロフィールも履歴も戻らない", { skip }, async () => {
+  const room = await makeRoom(admin, "投稿者プロフィール検証");
+  const other = await makeRoom(admin, "別の部屋");
+  const [keep, gone, left, outsider] = await Promise.all([
+    invitedActive(admin, room.room.id, "prof-keep", { displayName: "のこる人" }), invitedActive(admin, room.room.id, "prof-gone", { displayName: "無効になる人" }),
+    invitedActive(admin, room.room.id, "prof-left", { displayName: "退会する人" }), invitedActive(admin, other.room.id, "prof-outsider", { displayName: "部外者" })]);
+  const g = await login(gone), l = await login(left), k = await login(keep);
+  await say(g.page, "無効になる人の投稿"); assert.ok(await waitText(k.page, "無効になる人の投稿"));
+  await say(l.page, "退会する人の投稿"); assert.ok(await waitText(k.page, "退会する人の投稿"));
+  await g.ctx.close(); await l.ctx.close(); await k.ctx.close();
+  // 無効化の前にログインしておき、そのトークンのまま（まだ期限内）で拒否されることを確かめる
+  const held = { gone: await signedIn(gone.email, gone.password), left: await signedIn(left.email, left.password), outsider: await signedIn(outsider.email, outsider.password) };
+  await deactivateMember(admin, gone.participantId);
+  await deactivateMember(admin, left.participantId, { state: "left" });
+
+  // 残ったメンバーが開き直す（新しいブラウザ文脈=再読み込み相当）
+  const k2 = await login(keep);
+  const log = await k2.page.locator('[data-testid="chat-log"]').innerText();
+  assert.ok(log.includes("無効になる人の投稿") && log.includes("退会する人の投稿"), "過去の投稿は残る");
+  assert.ok(log.includes("無効になる人") && log.includes("退会する人"), "投稿に名前が残る");
+  assert.ok(!log.includes("不明"), "「不明」にならない");
+  const members = await k2.page.locator("header, .members, main").first().innerText();
+  assert.equal((members.match(/無効になる人$/gm) ?? []).length, 0, "メンバー一覧には出ない（投稿の名前表示だけ）");
+  await k2.page.reload({ waitUntil: "networkidle" });
+  assert.ok((await k2.page.locator('[data-testid="chat-log"]').innerText()).includes("無効になる人"), "再読み込み後も名前が残る");
+  await k2.ctx.close();
+
+  // 無効化された本人・退会した本人・部外者: プロフィール（旧メンバーも自分以外）・履歴・送信は戻らない
+  const rest = async ({ client }) => {
+    const [prof, msgs, ppl, send] = await Promise.all([
+      client.from("room_author_profiles").select("id"), client.from("messages").select("id").eq("room_id", room.room.id),
+      client.from("participants").select("id").eq("id", keep.participantId), client.rpc("send_message", { p_room_id: room.room.id, p_client_message_id: randomUUID(), p_body: "戻ってはいけない" }),
+    ]);
+    return { profiles: prof.data?.length ?? 0, messages: msgs.data?.length ?? 0, people: ppl.data?.length ?? 0, sendDenied: !!send.error };
+  };
+  const out = { gone: await rest(held.gone), left: await rest(held.left), outsider: await rest(held.outsider) };
+  for (const [who, r] of Object.entries(out)) {
+    assert.deepEqual({ profiles: r.profiles, messages: r.messages, people: r.people, sendDenied: r.sendDenied }, { profiles: 0, messages: 0, people: 0, sendDenied: true }, who);
+  }
+  result.authorProfiles = { remainingMemberSeesNames: true, noUnknownLabel: true, notInMemberList: true, afterReload: true, deniedWhenRetried: out };
 });
 
 test("再有効化: 管理者が戻すと、同じ人が入り直せ、履歴（無効だった間の投稿を含む）が読める", { skip }, async () => {
