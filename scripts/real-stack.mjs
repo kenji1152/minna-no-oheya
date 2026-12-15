@@ -1,0 +1,135 @@
+// 隔離ローカル専用: 本物のSupabase部品（Auth/Realtime/PostgREST/Postgres）をDockerで起動・停止する。
+//   node scripts/real-stack.mjs up        起動して待つ（鍵は実行ごとに乱数。.local/real-stack/ に権限600で保存）
+//   node scripts/real-stack.mjs migrate   supabase/migrations を全部流す（up直後に1回）
+//   node scripts/real-stack.mjs down      停止して、データ（ボリューム）ごと削除
+//   node scripts/real-stack.mjs test      up → migrate → tests/real を実行 → 必ず down
+// 外部のSupabase・メール・課金サービスには一切接続しない。公開ポートは 127.0.0.1 のみ。
+import { spawnSync } from "node:child_process";
+import { createHmac, randomBytes } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import path from "node:path";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const STACK_DIR = path.join(ROOT, "supabase/real-stack");
+const LOCAL = path.join(ROOT, ".local/real-stack");
+const ENV_FILE = path.join(LOCAL, "stack.env");
+const KEYS_FILE = path.join(LOCAL, "keys.json");
+const PROJECT = "minna-real";
+const REALTIME_IMAGE = "supabase/realtime:v2.34.47"; // compose.yaml と同じ版
+
+const b64 = (b) => Buffer.from(b).toString("base64url");
+const jwt = (secret, claims) => {
+  const h = b64(JSON.stringify({ alg: "HS256", typ: "JWT" }));
+  const p = b64(JSON.stringify(claims));
+  return `${h}.${p}.${createHmac("sha256", secret).update(`${h}.${p}`).digest("base64url")}`;
+};
+const run = (cmd, args, opts = {}) => spawnSync(cmd, args, { encoding: "utf8", stdio: opts.inherit ? "inherit" : "pipe", ...opts });
+const compose = (args, opts) => run("docker", ["compose", "-p", PROJECT, "--env-file", ENV_FILE, "-f", path.join(STACK_DIR, "compose.yaml"), ...args], opts);
+
+export function loadKeys() {
+  const env = Object.fromEntries(readFileSync(ENV_FILE, "utf8").split("\n").filter(Boolean).map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
+  const keys = JSON.parse(readFileSync(KEYS_FILE, "utf8"));
+  return { ...keys, dbPassword: env.DB_PASSWORD, jwtSecret: env.JWT_SECRET, dbUrl: `postgresql://supabase_admin:${env.DB_PASSWORD}@127.0.0.1:${env.DB_PORT}/postgres`, dbPort: Number(env.DB_PORT) };
+}
+
+// Realtimeは待ち受けを IPv6 固定（socket_opts: [:inet6]）にしている。IPv6の無い環境（このCloudのカーネルなど）では
+// 起動できないため、イメージ内の runtime.exs をコピーして「待ち受けのアドレス族」1か所だけ IPv4 にして差し替える。
+// 認証・認可（RLSでの購読判定）やBroadcastの処理には触れない。
+function preparedRuntimeExs() {
+  const r = run("docker", ["run", "--rm", "--entrypoint", "cat", REALTIME_IMAGE, "/app/releases/2.34.47/runtime.exs"]);
+  if (r.status !== 0) throw new Error(`Realtimeイメージから runtime.exs を取り出せません: ${r.stderr}`);
+  const patched = r.stdout.replace("socket_opts: [:inet6]", "socket_opts: [:inet]");
+  if (patched === r.stdout) throw new Error("runtime.exs の想定箇所が見つかりません（Realtimeの版が変わった可能性）。");
+  const file = path.join(LOCAL, "realtime-runtime.exs");
+  writeFileSync(file, patched, { mode: 0o644 }); // 秘密を含まない（イメージ内の設定の写し）。コンテナ内の別ユーザーが読めるよう644
+  chmodSync(file, 0o644);
+  return file;
+}
+
+function prepareSecrets() {
+  mkdirSync(LOCAL, { recursive: true, mode: 0o700 });
+  const apiPort = process.env.REAL_API_PORT ?? "54421";
+  const dbPort = process.env.REAL_DB_PORT ?? "54422";
+  const secret = randomBytes(32).toString("hex"); // 実行ごとの乱数。コミットしない
+  const now = Math.floor(Date.now() / 1000);
+  const exp = now + 60 * 60 * 24 * 2; // 管理用キーは2日で失効
+  const jwtExp = process.env.REAL_JWT_EXP ?? "3600";
+  writeFileSync(ENV_FILE, [
+    `DB_PASSWORD=${randomBytes(24).toString("hex")}`,
+    `JWT_SECRET=${secret}`,
+    `JWT_EXP=${jwtExp}`,
+    `REALTIME_SECRET_KEY_BASE=${randomBytes(48).toString("hex")}`,
+    `API_PORT=${apiPort}`,
+    `DB_PORT=${dbPort}`,
+    `REALTIME_RUNTIME_EXS=${preparedRuntimeExs()}`,
+  ].join("\n") + "\n", { mode: 0o600 });
+  writeFileSync(KEYS_FILE, JSON.stringify({
+    url: `http://127.0.0.1:${apiPort}`,
+    anonKey: jwt(secret, { role: "anon", iss: "minna-local", iat: now, exp }),
+    serviceKey: jwt(secret, { role: "service_role", iss: "minna-local", iat: now, exp }),
+  }), { mode: 0o600 });
+}
+
+async function waitFor(label, fn, ms = 180000) {
+  const t0 = Date.now();
+  let last = "";
+  while (Date.now() - t0 < ms) {
+    try { const r = await fn(); if (r === true) return; last = String(r); } catch (e) { last = e.message; }
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+  throw new Error(`${label} が時間内に起動しませんでした: ${last}`);
+}
+
+const psql = (sql) => compose(["exec", "-T", "-e", "PGOPTIONS=-c client_min_messages=warning", "db", "psql", "-U", "supabase_admin", "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-tA", "-c", sql]);
+
+export async function up() {
+  if (run("docker", ["info"]).status !== 0) throw new Error("Dockerデーモンに接続できません。");
+  prepareSecrets();
+  const r = compose(["up", "-d", "--quiet-pull"], { inherit: true });
+  if (r.status !== 0) throw new Error("docker compose up に失敗しました。");
+  const { url, anonKey } = loadKeys();
+  await waitFor("Auth", async () => (await fetch(`${url}/auth/v1/health`, { headers: { apikey: anonKey } })).ok);
+  await waitFor("REST", async () => (await fetch(`${url}/rest/v1/`, { headers: { apikey: anonKey } })).status < 500);
+  // Realtimeのテナント（公式の自己ホスト構成が seed する realtime-dev）の移行が終わり、realtime.messages ができるまで待つ。
+  await waitFor("Realtime", async () => {
+    const h = await fetch(`${url}/realtime/v1/api/tenants/realtime-dev/health`, { headers: { apikey: anonKey, Authorization: `Bearer ${anonKey}` } });
+    if (!h.ok) return `health ${h.status}`;
+    const q = psql("select to_regclass('realtime.messages') is not null and exists (select 1 from pg_proc p join pg_namespace n on n.oid=p.pronamespace where n.nspname='realtime' and p.proname='send')");
+    return q.stdout.trim() === "t" ? true : `realtime.messages/send 未作成 ${q.stderr.trim()}`;
+  }, 240000);
+  console.log(`起動しました: ${url}（127.0.0.1のみ）`);
+}
+
+export function migrate() {
+  const dir = path.join(ROOT, "supabase/migrations");
+  for (const f of readdirSync(dir).filter((x) => x.endsWith(".sql")).sort()) {
+    const r = compose(["exec", "-T", "db", "psql", "-U", "supabase_admin", "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-q", "-1"], { input: readFileSync(path.join(dir, f), "utf8") });
+    if (r.status !== 0) throw new Error(`マイグレーション ${f} に失敗:\n${r.stderr}`);
+    console.log(`適用: ${f}`);
+  }
+}
+
+export function down() {
+  if (!existsSync(ENV_FILE)) return;
+  compose(["down", "-v", "--remove-orphans", "-t", "3"], { inherit: true });
+}
+
+const cmd = process.argv[2];
+if (import.meta.url === `file://${process.argv[1]}`) {
+  try {
+    if (cmd === "up") await up();
+    else if (cmd === "migrate") migrate();
+    else if (cmd === "down") down();
+    else if (cmd === "test") {
+      let code = 1;
+      try {
+        await up();
+        migrate();
+        const t = spawnSync(process.execPath, ["--test", "--test-concurrency=1", ...(process.argv.slice(3).length ? process.argv.slice(3) : ["tests/real/*.test.mjs"])], { cwd: ROOT, stdio: "inherit", env: { ...process.env, REAL_STACK: "1" } });
+        code = t.status ?? 1;
+      } finally { down(); }
+      process.exit(code);
+    } else { console.error("使い方: up | migrate | down | test"); process.exit(2); }
+  } catch (e) { console.error(e.message); process.exit(1); }
+}

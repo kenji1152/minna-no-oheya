@@ -1,0 +1,92 @@
+# 隔離ローカル専用の「本物のSupabase部品」スタック（Auth=GoTrue / Realtime / PostgREST / Postgres）。
+# 公式の自己ホスト構成（supabase/docker）を最小にしたもの。外部のSupabaseには接続しない。
+# - 公開は 127.0.0.1 だけ（外から届かない）。
+# - 鍵・パスワードはGitに入れない。scripts/real-stack.mjs up が実行ごとに乱数で作り、.local/ に書く（権限600）。
+# - メールは送らない: SMTPを設定せず、確認メールは自動確認（GOTRUE_MAILER_AUTOCONFIRM）。
+name: minna-real
+services:
+  db:
+    image: supabase/postgres:15.8.1.060
+    environment:
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      PGPASSWORD: ${DB_PASSWORD}
+      POSTGRES_HOST: /var/run/postgresql
+      POSTGRES_DB: postgres
+      POSTGRES_PORT: "5432"
+    ports: ["127.0.0.1:${DB_PORT:-54422}:5432"]
+    volumes:
+      - ./db-init/99-realtime.sql:/docker-entrypoint-initdb.d/migrations/99-realtime.sql:ro
+      - ./db-init/99-roles.sql:/docker-entrypoint-initdb.d/migrations/99-roles.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-h", "localhost"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+
+  auth:
+    image: supabase/gotrue:v2.158.1
+    depends_on: { db: { condition: service_healthy } }
+    environment:
+      GOTRUE_API_HOST: 0.0.0.0
+      GOTRUE_API_PORT: "9999"
+      API_EXTERNAL_URL: http://127.0.0.1:${API_PORT:-54421}
+      GOTRUE_DB_DRIVER: postgres
+      GOTRUE_DB_DATABASE_URL: postgres://supabase_auth_admin:${DB_PASSWORD}@db:5432/postgres
+      GOTRUE_SITE_URL: http://127.0.0.1:3000
+      # 公開登録・匿名ログインは閉じる。ユーザーは管理者APIでしか作れない。
+      GOTRUE_DISABLE_SIGNUP: "true"
+      GOTRUE_EXTERNAL_ANONYMOUS_USERS_ENABLED: "false"
+      GOTRUE_EXTERNAL_EMAIL_ENABLED: "true"
+      GOTRUE_EXTERNAL_PHONE_ENABLED: "false"
+      GOTRUE_MAILER_AUTOCONFIRM: "true"
+      GOTRUE_PASSWORD_MIN_LENGTH: "12"
+      GOTRUE_JWT_SECRET: ${JWT_SECRET}
+      GOTRUE_JWT_EXP: ${JWT_EXP:-3600}
+      GOTRUE_JWT_DEFAULT_GROUP_NAME: authenticated
+      GOTRUE_JWT_ADMIN_ROLES: service_role
+      GOTRUE_JWT_AUD: authenticated
+
+  rest:
+    image: postgrest/postgrest:v12.2.12
+    depends_on: { db: { condition: service_healthy } }
+    environment:
+      PGRST_DB_URI: postgres://authenticator:${DB_PASSWORD}@db:5432/postgres
+      PGRST_DB_SCHEMAS: public
+      PGRST_DB_ANON_ROLE: anon
+      PGRST_JWT_SECRET: ${JWT_SECRET}
+      PGRST_DB_USE_LEGACY_GUCS: "false"
+      PGRST_APP_SETTINGS_JWT_SECRET: ${JWT_SECRET}
+      PGRST_APP_SETTINGS_JWT_EXP: ${JWT_EXP:-3600}
+
+  realtime:
+    image: supabase/realtime:v2.34.47
+    container_name: realtime-dev.supabase-realtime
+    depends_on: { db: { condition: service_healthy } }
+    environment:
+      PORT: "4000"
+      DB_HOST: db
+      DB_PORT: "5432"
+      DB_USER: supabase_admin
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME: postgres
+      DB_AFTER_CONNECT_QUERY: SET search_path TO _realtime
+      DB_ENC_KEY: supabaserealtime
+      API_JWT_SECRET: ${JWT_SECRET}
+      SECRET_KEY_BASE: ${REALTIME_SECRET_KEY_BASE}
+      ERL_AFLAGS: -proto_dist inet_tcp
+      DNS_NODES: "''"
+      RLIMIT_NOFILE: "10000"
+      APP_NAME: realtime
+      SEED_SELF_HOST: "true"
+      RUN_JANITOR: "true"
+      LOG_LEVEL: info
+      ECTO_IPV6: "false"
+      DB_IP_VERSION: ipv4
+    volumes:
+      - ${REALTIME_RUNTIME_EXS}:/app/releases/2.34.47/runtime.exs:ro
+
+  gateway:
+    image: nginx:1.27-alpine
+    depends_on: [auth, rest, realtime]
+    ports: ["127.0.0.1:${API_PORT:-54421}:8000"]
+    volumes: ["./nginx.conf:/etc/nginx/conf.d/default.conf:ro"]

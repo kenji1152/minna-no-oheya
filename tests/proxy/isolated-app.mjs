@@ -56,17 +56,17 @@ function run(cwd, args, env) {
 }
 
 /** 専用ディレクトリで build する。失敗したら例外。 */
-export async function buildIsolated(dir, srcRoot) {
+export async function buildIsolated(dir, srcRoot, extraEnv = {}) {
   const next = join(srcRoot, "node_modules/next/dist/bin/next");
-  const r = await run(dir, [next, "build"], cleanEnv());
+  const r = await run(dir, [next, "build"], cleanEnv(extraEnv));
   if (r.code !== 0) throw new Error(`isolated build failed:\n${r.out.slice(-1500)}`);
   return r.out;
 }
 
 /** 専用ビルドを起動する（ポートは空きを自動選択）。 */
-export async function startIsolated(dir, srcRoot, port) {
+export async function startIsolated(dir, srcRoot, port, extraEnv = {}) {
   const next = join(srcRoot, "node_modules/next/dist/bin/next");
-  const p = spawn(process.execPath, [next, "start", "-p", String(port), "-H", "127.0.0.1"], { cwd: dir, env: cleanEnv(), stdio: "pipe" });
+  const p = spawn(process.execPath, [next, "start", "-p", String(port), "-H", "127.0.0.1"], { cwd: dir, env: cleanEnv(extraEnv), stdio: "pipe" });
   const log = { text: "" };
   p.stdout.on("data", (d) => (log.text += d)); p.stderr.on("data", (d) => (log.text += d));
   for (let i = 0; i < 80; i++) {
