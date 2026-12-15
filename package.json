@@ -16,7 +16,8 @@
     "test:db": "node --test \"tests/db/*.test.mjs\"",
     "test": "npm run test:unit && npm run test:db",
     "smoke": "node scripts/smoke.mjs",
-    "icons": "node scripts/make-icons.mjs"
+    "icons": "node scripts/make-icons.mjs",
+    "test:proxy": "node --test \"tests/proxy/*.test.mjs\""
   },
   "dependencies": {
     "@supabase/ssr": "0.12.7",
