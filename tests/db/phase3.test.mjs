@@ -220,15 +220,15 @@ test("既読: メンバーが無効化された後は、その人は既読の情
 // ================================================================ 権限の棚卸し
 test("フェーズ3の関数: anonは呼べない。内部の部品（post_message・notify_*）は誰も直接呼べない", async () => {
   const exec = async (role, sig) => (await db.setup.query("select has_function_privilege($1, $2::regprocedure, 'execute') ok", [role, sig])).rows[0].ok;
-  for (const sig of ["public.send_stamp(uuid,uuid,text,uuid)", "public.retract_message(uuid,uuid)", "public.mark_read(uuid,bigint)", "public.send_message(uuid,uuid,text,uuid)"]) {
+  for (const sig of ["public.send_stamp(uuid,uuid,text,uuid)", "public.retract_message(uuid,uuid)", "public.mark_read(uuid,bigint)", "public.send_message(uuid,uuid,text,uuid)", "public.send_image(uuid,uuid,text,uuid)", "public.confirm_image_purged(text)"]) {
     assert.equal(await exec("anon", sig), false, `${sig}: anon`);
     assert.equal(await exec("public", sig), false, `${sig}: public`);
     assert.equal(await exec("authenticated", sig), true, `${sig}: authenticated`);
   }
-  for (const sig of ["public.post_message(uuid,uuid,text,text,uuid)", "public.notify_room_members(uuid,text,jsonb)", "public.notify_message_changed()"]) {
+  for (const sig of ["public.post_message(uuid,uuid,text,text,uuid,text)", "public.notify_room_members(uuid,text,jsonb)", "public.notify_message_changed()"]) {
     for (const role of ["anon", "authenticated", "public"]) assert.equal(await exec(role, sig), false, `${sig}: ${role}`);
   }
-  await denied(rpc(f.authA, "select public.post_message($1,$2,'text','直接',null)", [f.roomA, randomUUID()]));
+  await denied(rpc(f.authA, "select public.post_message($1,$2,'text','直接',null,null)", [f.roomA, randomUUID()]));
   await denied(rpc(f.authA, "select public.notify_room_members($1,'x','{}')", [f.roomA]));
 });
 
