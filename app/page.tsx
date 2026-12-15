@@ -22,7 +22,7 @@ export default async function Home() {
       <main className="login">
         <form action={signOut}>
           <h1>みんなのお部屋</h1>
-          <p className="notice">このアカウントは、お部屋に招待されていません。</p>
+          <p className="notice">このアカウントは、現在お部屋を利用できません（招待前・有効化前・無効化済みのいずれかです）。</p>
           <button type="submit">ログアウト</button>
         </form>
       </main>
