@@ -32,7 +32,7 @@ npm run build       # 本番ビルド
 npm run test:unit   # 再同期・送受信コントローラー(§11.2)・JST/本文検査
 npm run test:db     # 本物のPostgreSQLで: 同時再送(§11.1)・RLS・購読ポリシー（疑似Supabase。下記）
 npm run smoke       # 要 build。未ログインの拒否・PWA・no-store・Service Workerなし
-npm run test:proxy  # 要 build＋Playwright。x-forwarded-host付きのプロキシ越しでもログイン(Server Action)が拒否されない
+npm run test:proxy  # 要 Playwright（buildは不要）。専用にビルド・起動し、x-forwarded-host付きのプロキシ越しでもログイン(Server Action)が拒否されない。作業元の.env*・既存の.nextは使わない。ブラウザが無いと実ブラウザの検査は skip（REQUIRE_BROWSER=1 で失敗扱い）
 ```
 
 `test:db` は素のPostgreSQL 16（既定: Unixソケットの `postgresql://root@localhost/postgres?host=/var/run/postgresql`。
