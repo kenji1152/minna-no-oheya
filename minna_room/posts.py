@@ -1,13 +1,14 @@
-"""固定の架空投稿を1件だけ返す読み取り処理（書き込みなし）。"""
+"""固定JSONの架空投稿を1件だけ返す読み取り処理（書き込みなし）。"""
 
-_FIXTURE_ID = "four-room-fixture-01"
+import json
+from pathlib import Path
 
-_FIXTURE_POST = {
-    "id": _FIXTURE_ID,
-    "body": "接続テスト用の架空の投稿です。緑のカメレオンが赤い傘を見つけました。",
-    "createdAt": "2026-12-15T00:00:00Z",
-    "testOnly": True,
-}
+_FIXTURE_PATH = Path(__file__).parent / "data" / "fixture_post.json"
+
+
+def _load_fixture():
+    with _FIXTURE_PATH.open(encoding="utf-8") as f:
+        return json.load(f)
 
 
 def get_post(post_id):
@@ -16,6 +17,7 @@ def get_post(post_id):
     一致しない場合は例外にせず None を返す（見つからない扱い）。
     strip や小文字化などの正規化はしない。
     """
-    if post_id == _FIXTURE_ID:
-        return dict(_FIXTURE_POST)
+    post = _load_fixture()
+    if post_id == post["id"]:
+        return post
     return None

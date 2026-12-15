@@ -3,7 +3,7 @@
 
 ## 架空投稿の読み取り（Issue #1）
 
-固定の架空投稿を1件だけ返す、読み取り専用の最小処理です。Python標準ライブラリのみ・追加設定なし。
+固定JSON（`minna_room/data/fixture_post.json`）の架空投稿を1件だけ返す、読み取り専用の最小処理です。Python標準ライブラリのみ・追加設定なし。
 
 - `minna_room.get_post(post_id)`
   - ID（文字列）が `four-room-fixture-01` と**完全一致**したときだけ、4項目（`id` / `body` / `createdAt` / `testOnly`）の dict を返します。
