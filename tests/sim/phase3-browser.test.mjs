@@ -250,3 +250,18 @@ test("画像: 選んだ写真が相手の画面に出る。GIF・SVG・5MB超は
   while (Date.now() - t0 < 8000 && (await db.setup.query("select 1 from public.image_purge_queue where path=$1", [row.image_path])).rowCount) await sleep(150);
   assert.equal((await db.setup.query("select 1 from public.image_purge_queue where path=$1", [row.image_path])).rowCount, 0, "消したことが確認されて宿題が外れた");
 });
+
+test("取消の反映: 返信しようとしている投稿を相手が取り消すと、返信バーが閉じて本文が残らない（Codex指摘の再現）", { skip }, async () => {
+  const a = await login(users[0]), b = await login(users[1]);
+  const tag = randomUUID().slice(0, 5);
+  const secret = `返信予定の本文-${tag}`;
+  await say(a.page, secret);
+  assert.ok(await hasText(b.page, secret));
+  await b.page.locator(".bubble", { hasText: secret }).click();
+  await b.page.locator('[data-testid="act-reply"]').click();
+  await a.page.locator(".bubble", { hasText: secret }).first().click();
+  await a.page.locator('[data-testid="act-retract"]').click();
+  await a.page.locator('[data-testid="act-retract-confirm"]').click();
+  assert.ok(await gone(b.page, secret), "返信バーを含め、Bの画面に取消前の本文が残らない");
+  assert.ok(await hasText(b.page, "返信しようとしていた投稿は取り消されました"));
+});

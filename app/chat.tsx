@@ -76,6 +76,7 @@ export function Chat(props: {
   const [extra, setExtra] = useState<Record<string, Msg>>({}); // 引用元のうち、いま読み込んでいる範囲の外にあるもの
   const myRead0 = props.initialReads.find((r) => r.participant_id === meId)?.last_read_seq ?? 0;
   const [readBase, setReadBase] = useState(myRead0); // 「ここから未読」の基準（画面を開いた時／裏から戻った時の自分の既読位置）
+  const [readTick, setReadTick] = useState(0);        // 既読の送信を、失敗・通信復帰のあとにやり直すための合図
   const sentReadRef = useRef(myRead0);                // 既読として送った最大の位置
 
   const flashNotice = useCallback((t: string) => { setNotice(t); setTimeout(() => setNotice((n) => (n === t ? null : n)), 3500); }, []);
@@ -104,6 +105,15 @@ export function Chat(props: {
   const fetchReads = useCallback(async () => {
     const { data, error } = await supabase.from("room_read_state").select("participant_id, last_read_seq").eq("room_id", room.id);
     if (!error && data) setReads(data as ReadRow[]);
+  }, [supabase, room.id]);
+
+  // 読み込み範囲の外から取った引用元も、取消されうる。通知・再接続・復帰のたびに取り直して、取消前の本文を残さない。
+  const extraIdsRef = useRef<string[]>([]);
+  const refreshExtra = useCallback(async () => {
+    const ids = extraIdsRef.current;
+    if (ids.length === 0) return;
+    const { data, error } = await supabase.from("messages").select(MSG_COLS).eq("room_id", room.id).in("id", ids);
+    if (!error && data) setExtra((e) => ({ ...e, ...Object.fromEntries((data as Msg[]).map((m) => [m.id, m])) }));
   }, [supabase, room.id]);
 
   const downloadImage = useCallback(async (path: string) => {
@@ -157,9 +167,15 @@ export function Chat(props: {
         },
         // 取消は既存の行の変更なので、窓の先頭以降の「取消済みの行」を取り直して反映する
         fetchRetracted: async (from) => {
-          const { data, error } = await supabase.from("messages").select(MSG_COLS).eq("room_id", room.id).gte("seq", from).not("deleted_at", "is", null).order("seq", { ascending: true }).limit(500);
-          if (error) throw error;
-          return (data ?? []) as Msg[];
+          const out: Msg[] = [];
+          let cursor = from - 1;
+          for (;;) { // 500件ごとに続きも取る（取消が多くても、保持範囲の取消をすべて反映する）
+            const { data, error } = await supabase.from("messages").select(MSG_COLS).eq("room_id", room.id).gt("seq", cursor).not("deleted_at", "is", null).order("seq", { ascending: true }).limit(500);
+            if (error) throw error;
+            out.push(...((data ?? []) as Msg[]));
+            if (!data || data.length < 500) return out;
+            cursor = data[data.length - 1].seq;
+          }
         },
         fetchRange: async (from, before) => {
           const { data, error } = await supabase.from("messages").select(MSG_COLS).eq("room_id", room.id).gte("seq", from).lt("seq", before).order("seq", { ascending: true }).limit(1000);
@@ -192,6 +208,7 @@ export function Chat(props: {
         .on("broadcast", { event: "message_changed" }, ({ payload }) => {
           if ((payload as { room_id?: unknown }).room_id !== room.id) return;
           void ctl.refreshRetracted();
+          void refreshExtra();
         })
         // 既読: 相手が読んだ位置。値は検査してから反映する
         .on("broadcast", { event: "read_updated" }, ({ payload }) => {
@@ -201,7 +218,7 @@ export function Chat(props: {
           setReads((rs) => [...rs.filter((r) => r.participant_id !== row.participant_id), row]);
         })
         .subscribe((status) => {
-          if (status === "SUBSCRIBED") { void verifyAccess(); void ctl.sync(); void fetchReads(); } // 初回接続・再接続のたびに確認して取り直す
+          if (status === "SUBSCRIBED") { void verifyAccess(); void ctl.sync(); void fetchReads(); void refreshExtra(); setReadTick((t) => t + 1); } // 初回接続・再接続のたびに確認して取り直す
           if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") { ctl.setSyncError(true); void verifyAccess(); }
         });
     })();
@@ -210,11 +227,11 @@ export function Chat(props: {
       setVisible(v);
       // 裏から戻ったときは、その時点の自分の既読位置を「未読の基準」にする（離れている間に届いた分に区切りが出る）
       if (!v) setReadBase(sentReadRef.current);
-      if (v) { void verifyAccess(); void ctl.sync(); void fetchReads(); }
+      if (v) { void verifyAccess(); void ctl.sync(); void fetchReads(); void refreshExtra(); setReadTick((t) => t + 1); }
     };
     const timer = setInterval(() => { if (document.visibilityState === "visible") void verifyAccess(); }, ACCESS_CHECK_MS);
     const { data: sub } = supabase.auth.onAuthStateChange((event) => { if (event === "SIGNED_OUT") void lock(); });
-    const online = () => { if (document.visibilityState === "visible") { void verifyAccess(); void ctl.sync(); void fetchReads(); } };
+    const online = () => { if (document.visibilityState === "visible") { void verifyAccess(); void ctl.sync(); void fetchReads(); void refreshExtra(); setReadTick((t) => t + 1); } };
     document.addEventListener("visibilitychange", wake);
     window.addEventListener("online", online);
     window.addEventListener("pageshow", online);
@@ -227,7 +244,7 @@ export function Chat(props: {
       window.removeEventListener("pageshow", online);
       if (channel) void supabase.removeChannel(channel);
     };
-  }, [supabase, room.id, meId, ctl, verifyAccess, lock, fetchReads]);
+  }, [supabase, room.id, meId, ctl, verifyAccess, lock, fetchReads, refreshExtra]);
 
   // キーボードで送信欄が隠れないよう、見えている高さに合わせる（iOSはvisualViewportだけが縮む）。
   useEffect(() => {
@@ -285,9 +302,13 @@ export function Chat(props: {
     const prev = sentReadRef.current;
     sentReadRef.current = target;
     void supabase.rpc("mark_read", { p_room_id: room.id, p_seq: target }).then(({ error }) => {
-      if (error) { sentReadRef.current = Math.min(sentReadRef.current, prev); if (error.code === "42501") void verifyAccess(); }
+      if (error) {
+        sentReadRef.current = Math.min(sentReadRef.current, prev);
+        if (error.code === "42501") void verifyAccess();
+        else setTimeout(() => setReadTick((t) => t + 1), 3000); // 通信エラーなどは少し待ってやり直す
+      }
     });
-  }, [visible, atBottom, snap.lastContiguous, locked, supabase, room.id, verifyAccess]);
+  }, [visible, atBottom, snap.lastContiguous, locked, supabase, room.id, verifyAccess, readTick]);
 
   // 引用元が、いま読み込んでいる範囲の外にあるときは、その行だけ取りに行く（RLS付き）
   const loadedById = useMemo(() => new Map(shown.map((m) => [m.id, m])), [shown]);
@@ -303,7 +324,12 @@ export function Chat(props: {
     });
     return () => { off = true; };
   }, [shown, livePending, loadedById, extra, supabase, room.id]);
+  extraIdsRef.current = Object.keys(extra);
   const lookup = (id: string): Msg | undefined => loadedById.get(id) ?? extra[id];
+  // 返信しようとしている投稿が、相手に取り消されたら、返信バーを閉じる（取消前の本文を残さない）
+  const replyLive = replyTo ? lookup(replyTo.id) : undefined;
+  const replyGone = !!replyLive?.deleted_at;
+  useEffect(() => { if (replyGone) { setReplyTo(null); flashNotice("返信しようとしていた投稿は取り消されました"); } }, [replyGone, flashNotice]);
 
   const taRef = useRef<HTMLTextAreaElement>(null);
   useEffect(() => { if (text === "" && taRef.current) taRef.current.style.height = "auto"; }, [text]);
@@ -517,7 +543,7 @@ export function Chat(props: {
         <div className="reply-bar" data-testid="reply-bar">
           <div>
             <b>{byId.get(replyTo.sender_id)?.display_name ?? "不明"}</b>に返信
-            <span>{quotePreview(replyTo)}</span>
+            <span>{quotePreview(replyLive ?? replyTo)}</span>
           </div>
           <button type="button" aria-label="返信をやめる" data-testid="reply-cancel" onClick={() => setReplyTo(null)}>✕</button>
         </div>
