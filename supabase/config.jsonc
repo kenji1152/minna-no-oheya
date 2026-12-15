@@ -1,0 +1,20 @@
+{
+  // ローカルSupabase（supabase start）専用の最小設定。公式CLIの `supabase init` が出す config.jsonc の項目名に合わせた。
+  // ⚠ Cloud（Docker無し）では `supabase start` を実行できず、この設定での起動は未確認。
+  "$schema": "https://supabase.com/schemas/config/v1.json",
+  "project_id": "minna-no-oheya",
+  "api": { "enabled": true, "schemas": ["public"] },
+  "db": { "major_version": 17 },
+  "realtime": { "enabled": true },
+  "auth": {
+    "enabled": true,
+    "site_url": "http://127.0.0.1:3000",
+    // 新規登録・匿名ログインは閉じる。ログインできるのは seed-local-users が作った架空の2人だけ。
+    "enable_signup": false,
+    "enable_anonymous_sign_ins": false,
+    "enable_manual_linking": false,
+    "minimum_password_length": 12,
+    "email": { "enabled": true, "enable_confirmations": false, "double_confirm_changes": true },
+    "sms": { "enabled": false }
+  }
+}
