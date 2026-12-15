@@ -2,7 +2,7 @@
   "name": "minna-no-oheya",
   "version": "0.0.0",
   "private": true,
-  "description": "みんなのお部屋 本体（フェーズ0：最小の土台）",
+  "description": "みんなのお部屋 本体（フェーズ1：招待メンバーのテキストチャットとiPhone PWA）",
   "engines": {
     "node": ">=22.0.0 <23",
     "npm": ">=10"
@@ -11,17 +11,26 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test:unit": "node --test \"tests/unit/*.test.ts\"",
+    "test:db": "node --test \"tests/db/*.test.mjs\"",
+    "test": "npm run test:unit && npm run test:db",
+    "smoke": "node scripts/smoke.mjs",
+    "icons": "node scripts/make-icons.mjs"
   },
   "dependencies": {
+    "@supabase/ssr": "0.12.7",
+    "@supabase/supabase-js": "2.120.1",
     "next": "16.5.1",
     "react": "19.3.1",
     "react-dom": "19.3.1"
   },
   "devDependencies": {
     "@types/node": "22.20.8",
+    "@types/pg": "8.23.1",
     "@types/react": "19.3.4",
     "@types/react-dom": "19.3.0",
+    "pg": "8.23.1",
     "typescript": "7.0.2"
   }
 }
