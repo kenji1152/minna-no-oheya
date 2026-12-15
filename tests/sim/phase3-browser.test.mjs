@@ -1,0 +1,217 @@
+// フェーズ3の画面操作を、実ブラウザ（Chromium）× 専用ビルドの実アプリ × 代役サーバー（tests/sim/sim-backend.mjs）で確かめる。
+// ⚠ 代役サーバーは本物のSupabaseではない（認証・REST・Realtimeが代役。DB・RLS・RPCは本物のPostgreSQL）。詳細は sim-backend.mjs の冒頭。
+// ⚠ iPhone実機・Safari/WebKit ではない。Playwrightが無い環境では skip（REQUIRE_BROWSER=1 なら失敗）。
+import { test, before, after, afterEach } from "node:test";
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+import { createTestDb, seedFixture } from "../db/harness.mjs";
+import { startSimBackend } from "./sim-backend.mjs";
+import { buildIsolated, cleanup, freePort, prepareIsolatedApp, startIsolated } from "../proxy/isolated-app.mjs";
+
+let playwright = null;
+try { playwright = createRequire(import.meta.url)("playwright"); } catch { /* skip */ }
+const skip = playwright ? false : "playwright が無いため skip（ブラウザ検査は未実施）";
+if (skip && process.env.REQUIRE_BROWSER === "1") throw new Error("REQUIRE_BROWSER=1 ですが playwright がありません");
+
+const SRC = fileURLToPath(new URL("../../", import.meta.url));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let db, f, sim, appDir, app, base, browser, users;
+const ctxs = [];
+
+before(async () => {
+  if (skip) return;
+  db = await createTestDb();
+  f = await seedFixture(db);
+  users = [
+    { email: "a@example.test", password: "sim-pass-A-123456", authId: f.authA },
+    { email: "b@example.test", password: "sim-pass-B-123456", authId: f.authB },
+  ];
+  sim = await startSimBackend({ db, users });
+  const env = { NEXT_PUBLIC_SUPABASE_URL: sim.url, NEXT_PUBLIC_SUPABASE_ANON_KEY: sim.anonKey };
+  appDir = prepareIsolatedApp(SRC);
+  await buildIsolated(appDir, SRC, env);
+  const port = await freePort();
+  app = await startIsolated(appDir, SRC, port, env);
+  base = `http://127.0.0.1:${port}`;
+  browser = await playwright.chromium.launch();
+});
+after(async () => {
+  for (const c of ctxs) await c.close().catch(() => {});
+  await browser?.close(); app?.proc.kill("SIGTERM");
+  await sleep(300);
+  if (appDir) cleanup(appDir);
+  await sim?.close(); await db?.drop();
+});
+
+afterEach(async () => { while (ctxs.length) await ctxs.pop().close().catch(() => {}); }); // 前のテストの画面が残って既読・通知を受けないよう、毎回閉じる
+
+async function login(u) {
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 700 } });
+  ctxs.push(ctx);
+  const page = await ctx.newPage();
+  await page.goto(`${base}/login`, { waitUntil: "networkidle" });
+  await page.fill('input[name="email"]', u.email);
+  await page.fill('input[name="password"]', u.password);
+  await page.click('button[type="submit"]');
+  await page.waitForURL(`${base}/`, { timeout: 15000 });
+  await page.waitForSelector('[data-testid="chat-log"]');
+  return { ctx, page };
+}
+const openPage = async (ctx) => {
+  const page = await ctx.newPage();
+  await page.goto(`${base}/`, { waitUntil: "networkidle" });
+  await page.waitForSelector('[data-testid="chat-log"]');
+  return page;
+};
+const say = async (page, t) => { await page.fill("textarea", t); await page.click("button.btn"); };
+const hasText = async (page, t, ms = 10000) => { try { await page.waitForFunction((x) => document.body.innerText.includes(x), t, { timeout: ms }); return true; } catch { return false; } };
+const gone = async (page, t, ms = 10000) => { try { await page.waitForFunction((x) => !document.body.innerText.includes(x), t, { timeout: ms }); return true; } catch { return false; } };
+async function sendAs(sub, body, reply = null) {
+  await db.setup.query("begin");
+  await db.setup.query("set local role authenticated");
+  await db.setup.query("select set_config('request.jwt.claim.sub',$1,true)", [sub]);
+  const r = await db.setup.query("select id, seq from public.send_message($1,$2,$3,$4)", [f.roomA, randomUUID(), body, reply]);
+  await db.setup.query("commit");
+  return r.rows[0];
+}
+const readOf = async (pid) => Number((await db.setup.query("select coalesce(max(last_read_seq),0) s from public.room_read_state where room_id=$1 and participant_id=$2", [f.roomA, pid])).rows[0].s);
+const inView = (page, sel) => page.evaluate((s) => {
+  const el = document.querySelector(s), log = document.querySelector('[data-testid="chat-log"]');
+  if (!el) return null;
+  const a = el.getBoundingClientRect(), b = log.getBoundingClientRect();
+  return a.top >= b.top - 1 && a.bottom <= b.bottom + 1;
+}, sel);
+
+test("既読: 相手が画面を開いて末尾まで見ると、自分の投稿に「既読」が出る（リアルタイム）。見る前は出ない", { skip }, async () => {
+  const a = await login(users[0]);
+  await say(a.page, "既読テスト: こんにちは");
+  assert.ok(await hasText(a.page, "既読テスト: こんにちは"));
+  await sleep(600);
+  assert.equal(await a.page.locator('[data-testid="read-mark"]').count(), 0, "相手はまだ開いていない → 既読なし");
+  const b = await login(users[1]);
+  assert.ok(await hasText(b.page, "既読テスト: こんにちは"));
+  await a.page.waitForSelector('[data-testid="read-mark"]', { timeout: 10000 });
+  assert.equal(await a.page.locator('[data-testid="read-mark"]').count(), 1);
+});
+
+test("未読の区切り: 開くと「ここから未読」が出て、そこへ移る。末尾に来るまでは既読を送らない。末尾へ行くと既読になる", { skip }, async () => {
+  const b0 = await login(users[1]);
+  const start = Number((await db.setup.query("select last_seq s from public.rooms where id=$1", [f.roomA])).rows[0].s);
+  await b0.page.close(); // Bは画面を閉じる（Cookieは残る）
+  const firstId = (await sendAs(f.authA, "未読その1: 区切りの直後に出るはず")).id;
+  for (let i = 2; i <= 30; i++) await sendAs(f.authA, `未読その${i}: ${"あ".repeat(30)}`);
+  const last = Number((await db.setup.query("select last_seq s from public.rooms where id=$1", [f.roomA])).rows[0].s);
+  const before = await readOf(f.pB);
+  assert.ok(before <= start);
+  const page = await openPage(b0.ctx);
+  await page.waitForSelector('[data-testid="unread-divider"]');
+  assert.equal(await page.locator('[data-testid="unread-divider"]').count(), 1);
+  assert.equal(await inView(page, '[data-testid="unread-divider"]'), true, "区切りが画面内にある（そこへスクロールした）");
+  const nextRow = await page.evaluate(() => document.querySelector('[data-testid="unread-divider"]').nextElementSibling.innerText);
+  assert.match(nextRow, /未読その1:/, "区切りの直後が最初の未読");
+  await sleep(1200);
+  assert.ok(await readOf(f.pB) <= start, "末尾まで見ていない間は、既読を進めない");
+  assert.equal(await page.locator('[data-testid="to-bottom"]').count(), 1, "「最新へ」が出ている");
+  await page.locator('[data-testid="to-bottom"]').click();
+  const t0 = Date.now();
+  while (Date.now() - t0 < 8000 && (await readOf(f.pB)) < last) await sleep(100);
+  assert.equal(await readOf(f.pB), last, "末尾まで来たら既読が最新まで進む");
+  assert.equal(await page.locator('[data-testid="unread-divider"]').count(), 1, "区切りはこの画面の間は残る");
+  void firstId;
+});
+
+test("返信: 投稿を選んで返信すると、引用つきで送られ、相手の画面にも出る。引用を押すと元の投稿へ移る（古い投稿は取り込んで移る）", { skip }, async () => {
+  const a = await login(users[0]), b = await login(users[1]);
+  const tag = randomUUID().slice(0, 5);
+  const origin = `返信元-${tag}: みきちゃん、今日は何時ごろ帰ってくる？`;
+  await say(a.page, origin);
+  assert.ok(await hasText(b.page, origin));
+  await b.page.locator(".bubble", { hasText: origin }).click();
+  await b.page.locator('[data-testid="act-reply"]').click();
+  assert.match(await b.page.locator('[data-testid="reply-bar"]').innerText(), /返信元-/);
+  await say(b.page, `返信です-${tag}`);
+  assert.ok(await hasText(a.page, `返信です-${tag}`));
+  const q = a.page.locator('[data-testid="quote"]', { hasText: `返信元-${tag}` });
+  await q.waitFor();
+  assert.equal(await b.page.locator('[data-testid="reply-bar"]').count(), 0, "送信後に返信バーは閉じる");
+  // 画面外に出してから、引用を押して戻る
+  for (let i = 0; i < 25; i++) await sendAs(f.authB, `間の投稿${i} ${"い".repeat(25)}`);
+  await a.page.waitForFunction(() => document.body.innerText.includes("間の投稿24"));
+  assert.equal(await inView(a.page, `[data-mid] .bubble:has-text("返信元-${tag}")`).catch(() => null) ?? false, false);
+  await q.click();
+  await a.page.waitForFunction((t) => { const e = [...document.querySelectorAll(".row")].find((r) => r.innerText.includes(t) && !r.querySelector(".quote")); if (!e) return false; const r = e.getBoundingClientRect(), l = document.querySelector('[data-testid="chat-log"]').getBoundingClientRect(); return r.top >= l.top && r.bottom <= l.bottom; }, `返信元-${tag}`, { timeout: 8000 });
+
+  // 読み込み範囲（最新100件）より古い投稿への返信: 引用に元の抜粋が出て、押すと取り込んで移る
+  const oldId = (await sendAs(f.authA, `とても古い投稿-${tag}`)).id;
+  for (let i = 0; i < 110; i++) await sendAs(f.authA, `詰め物${i}`);
+  await sendAs(f.authB, `古い投稿への返信-${tag}`, oldId);
+  const page = await openPage(b.ctx);
+  assert.equal(await page.evaluate((t) => document.body.innerText.includes(t) && ![...document.querySelectorAll(".bubble")].some((e) => e.innerText.startsWith(t) && !e.querySelector(".quote")), `とても古い投稿-${tag}`), true, "窓の外の元は、引用の抜粋としてだけ見えている");
+  await page.locator('[data-testid="quote"]', { hasText: `とても古い投稿-${tag}` }).click();
+  await page.waitForFunction((t) => [...document.querySelectorAll(".row")].some((r) => r.innerText.includes(t) && !r.querySelector(".quote")), `とても古い投稿-${tag}`, { timeout: 8000 });
+});
+
+test("送信取消: 自分の投稿だけ取り消せる。双方に「メッセージの送信を取り消しました」。本文はDBから消え、引用からも消える。24時間後は出ない", { skip }, async () => {
+  const a = await login(users[0]), b = await login(users[1]);
+  const tag = randomUUID().slice(0, 5);
+  const secret = `取り消す内容-${tag}`;
+  await say(a.page, secret);
+  assert.ok(await hasText(b.page, secret));
+  // 相手の投稿には取消ボタンがない
+  await b.page.locator(".bubble", { hasText: secret }).click();
+  assert.equal(await b.page.locator('[data-testid="act-retract"]').count(), 0, "他人の投稿に取消は出ない");
+  assert.equal(await b.page.locator('[data-testid="act-reply"]').count(), 1);
+  // Bが引用返信しておく
+  await b.page.locator('[data-testid="act-reply"]').click();
+  await say(b.page, `引用して返信-${tag}`);
+  assert.ok(await hasText(a.page, `引用して返信-${tag}`));
+  // A: 取り消す
+  await a.page.locator(".bubble", { hasText: secret }).first().click();
+  await a.page.locator('[data-testid="act-retract"]').click();
+  await a.page.locator('[data-testid="act-retract-confirm"]').click();
+  assert.ok(await gone(a.page, secret), "自分の画面から本文が消える");
+  assert.ok(await gone(b.page, secret), "相手の画面からも（リアルタイムで）本文が消える");
+  for (const p of [a.page, b.page]) assert.ok((await p.locator('[data-testid="retracted"]').allInnerTexts()).some((t) => t === "メッセージの送信を取り消しました"));
+  const raw = (await db.setup.query("select string_agg(m::text,'|') t from public.messages m where room_id=$1", [f.roomA])).rows[0].t;
+  assert.ok(!raw.includes(secret), "DBのどこにも本文が残らない");
+  await b.page.reload({ waitUntil: "networkidle" });
+  assert.ok(!(await b.page.content()).includes(secret), "再読み込み後も本文は出ない（引用にも）");
+  assert.ok(await hasText(b.page, "メッセージの送信を取り消しました"));
+  // 24時間を過ぎた自分の投稿には、取消ボタンが出ない
+  const old = await sendAs(f.authA, `古い投稿-${tag}`);
+  await db.setup.query("begin"); await db.setup.query("set local session_replication_role = replica");
+  await db.setup.query("update public.messages set created_at = now() - interval '25 hours' where id=$1", [old.id]);
+  await db.setup.query("commit");
+  await a.page.reload({ waitUntil: "networkidle" });
+  await a.page.locator(".bubble", { hasText: `古い投稿-${tag}` }).click();
+  assert.equal(await a.page.locator('[data-testid="act-retract"]').count(), 0);
+});
+
+test("スタンプ: パネルから選ぶと大きな絵文字で双方に出る。返信にも使える", { skip }, async () => {
+  const a = await login(users[0]), b = await login(users[1]);
+  await a.page.locator('[data-testid="stamp-btn"]').click();
+  assert.equal(await a.page.locator('[data-testid="stamp-panel"] button').count(), 12);
+  await a.page.locator('[data-testid="stamp-party"]').click();
+  await b.page.locator('[data-testid="stamp"][aria-label="やったー"]').first().waitFor({ timeout: 10000 });
+  assert.equal(await a.page.locator('[data-testid="stamp-panel"]').count(), 0, "送ったらパネルは閉じる");
+  const size = await b.page.locator('[data-testid="stamp"]').first().evaluate((e) => parseFloat(getComputedStyle(e).fontSize));
+  assert.ok(size >= 48, `大きく表示: ${size}px`);
+  await b.page.locator('[data-testid="stamp"]').first().click();
+  await b.page.locator('[data-testid="act-reply"]').click();
+  await b.page.locator('[data-testid="stamp-btn"]').click();
+  await b.page.locator('[data-testid="stamp-thanks"]').click();
+  await a.page.locator('[data-testid="quote"]', { hasText: "やったー" }).waitFor({ timeout: 10000 });
+});
+
+test("無効化: 開いたままの画面は閉じ、無効化の後の投稿・取消・既読は届かない（新機能にも同じ失効が効く）", { skip }, async () => {
+  const a = await login(users[0]), b = await login(users[1]);
+  await db.setup.query("select public.admin_deactivate_member($1)", [f.pB]);
+  const secret = `無効化の後の秘密-${randomUUID().slice(0, 6)}`;
+  await say(a.page, secret);
+  await b.page.waitForSelector('[data-testid="locked"]', { timeout: 30000 });
+  assert.ok(!(await b.page.content()).includes(secret));
+  const n = (await db.setup.query("select count(*)::int n from public.room_read_state where participant_id=$1 and updated_at > now() - interval '1 second'", [f.pB])).rows[0].n;
+  assert.equal(n, 0);
+});
