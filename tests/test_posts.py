@@ -21,6 +21,9 @@ class GetPostTest(unittest.TestCase):
     def test_empty_id_is_not_found(self):
         self.assertIsNone(get_post(""))
 
+    def test_correct_id_with_trailing_space_is_not_found(self):
+        self.assertIsNone(get_post("four-room-fixture-01 "))
+
 
 if __name__ == "__main__":
     unittest.main()
