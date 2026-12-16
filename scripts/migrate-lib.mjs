@@ -231,6 +231,24 @@ export async function snapshot(client) {
  * 1本ごとの厳密な比較は applyPending が同じスナップショットの中で行う。
  */
 export async function historyKept(client, before) {
+  return consistentSnapshot(client, (c) => historyKeptIn(c, before));
+}
+
+/**
+ * トランザクションの外で指紋を取るとき用（db-update の開始時など）。snapshot() は複数の問い合わせなので、
+ * 読み取り専用の REPEATABLE READ にまとめ、途中で投稿がコミットされても件数・ダイジェスト・部屋ごとの最大 seq が
+ * 同じ時点のものになるようにする（Codex 5回目の指摘）。
+ */
+export async function consistentSnapshot(client, fn = snapshot) {
+  await client.query("begin isolation level repeatable read read only");
+  try {
+    const v = await fn(client);
+    await client.query("commit");
+    return v;
+  } catch (e) { await client.query("rollback").catch(() => {}); throw e; }
+}
+
+async function historyKeptIn(client, before) {
   if (!before) return { ok: true, problems: [], newMessages: 0 };
   const problems = [];
   const bounds = JSON.stringify(before.rooms.map((x) => ({ room_id: x.room_id, max_seq: x.max_seq })));

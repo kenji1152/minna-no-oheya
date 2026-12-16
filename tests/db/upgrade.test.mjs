@@ -9,7 +9,7 @@ import { cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import pg from "pg";
-import { MIGRATIONS_DIR, applyPending, baseline, historyKept, lintAdditive, listLocalMigrations, plan, readApplied, sameHistory, snapshot } from "../../scripts/migrate-lib.mjs";
+import { MIGRATIONS_DIR, applyPending, baseline, consistentSnapshot, historyKept, lintAdditive, listLocalMigrations, plan, readApplied, sameHistory, snapshot } from "../../scripts/migrate-lib.mjs";
 import { asUser, createTestDb, seedFixture } from "./harness.mjs";
 
 const PHASE2_LAST = "20261216000002"; // フェーズ2の最後の版（author_profiles）
@@ -296,4 +296,35 @@ test("同じDBへ2つの更新を同時に流しても、1本は1回だけ適用
     const held = (await d8.setup.query("select count(*)::int n from pg_locks where locktype = 'advisory'")).rows[0].n;
     assert.equal(held, 0, "終わったらロックは残らない");
   } finally { await second.end().catch(() => {}); await d8.drop(); }
+});
+
+test("Codex 5回目の指摘: 開始時の指紋を取る途中（件数の後・最大 seq の前）で投稿がコミットされても、開始時の指紋は1つの時点にそろい、処理全体の比較は誤検知しない", async () => {
+  const d9 = await createTestDb({ migrateThrough: null });
+  const app = new pg.Client({ connectionString: d9.url });
+  try {
+    await app.connect();
+    await applyPending(d9.setup, listLocalMigrations());
+    const f9 = await seedFixture(d9);
+    const post = (body) => asUser(app, { sub: f9.authA }, (c) => c.query("select * from public.send_message($1, $2, $3)", [f9.roomA, randomUUID(), body]));
+    await post("開始前の架空の投稿1");
+    // 投稿件数・ダイジェストを読んだ直後に、更新前のアプリからの投稿が1件コミットされる接続
+    const racing = () => {
+      let fired = false;
+      return { query: async (...a) => {
+        const r = await d9.setup.query(...a);
+        if (!fired && /count\(\*\)::int as messages/.test(String(a[0]))) { fired = true; await post("指紋の途中にコミットされた架空の投稿"); }
+        return r;
+      } };
+    };
+    // 修正前の取り方（トランザクションの外で snapshot）: 件数は1件分、最大 seq は2 にずれ、比較が誤検知する
+    const torn = await snapshot(racing());
+    assert.deepEqual([torn.messages, torn.rooms.find((x) => x.room_id === f9.roomA).max_seq], [1, 2], "ずれた指紋（指摘の再現）");
+    assert.equal((await historyKept(d9.setup, torn)).ok, false, "ずれた指紋では、何も壊していないのに unchanged=false になる");
+    // 修正後（db-update の開始時と同じ取り方）: 途中のコミットは見えず、件数と最大 seq が同じ時点
+    const before = await consistentSnapshot(racing());
+    assert.deepEqual([before.messages, before.rooms.find((x) => x.room_id === f9.roomA).max_seq], [2, 2]);
+    const k = await historyKept(d9.setup, before);
+    assert.deepEqual([k.ok, k.newMessages], [true, 1], "途中の投稿は新しい投稿として数え、誤検知しない");
+    assert.equal((await d9.setup.query("select current_setting('transaction_isolation') as v")).rows[0].v, "read committed", "取り終えたらトランザクションは閉じている");
+  } finally { await app.end().catch(() => {}); await d9.drop(); }
 });

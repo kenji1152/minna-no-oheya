@@ -7,7 +7,7 @@
 // TLS: Supabaseの証明書（ダッシュボードの Database Settings → SSL Configuration で入手）を PGSSLROOTCERT=<ファイル> で渡すと検証する。
 import { readFileSync } from "node:fs";
 import pg from "pg";
-import { applyPending, baseline, listLocalMigrations, plan, historyKept, readApplied, rejectUnsupported, snapshot, targetName } from "./migrate-lib.mjs";
+import { applyPending, baseline, consistentSnapshot, historyKept, listLocalMigrations, plan, readApplied, rejectUnsupported, targetName } from "./migrate-lib.mjs";
 
 const [cmd, ...rest] = process.argv.slice(2);
 const opt = {};
@@ -35,7 +35,7 @@ try {
     const local = listLocalMigrations();
     const applied = await readApplied(client);
     const p = plan(local, applied, { through: opt.through });
-    const before = await snapshot(client);
+    const before = await consistentSnapshot(client); // 開始時の指紋は1つのスナップショットで（更新前のアプリが投稿中でも、件数と最大 seq がずれない）
     log(`target=${name}${verifiedTls ? "" : "（TLS証明書を検証していません。PGSSLROOTCERT を推奨）"}`);
     log(`applied=${p.applied.length ? p.applied.join(",") : "(なし)"}`);
     log(`pending=${p.pending.length ? p.pending.map((m) => m.version).join(",") : "(なし)"}`);
