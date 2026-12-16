@@ -1,5 +1,6 @@
 // クラウド検証の事前確認（何も変更しない）。docs/cloud-verification.md §3・§6。
-//   node --env-file=.env.cloud.local scripts/cloud-preflight.mjs [--build]
+//   node --env-file=.env.cloud.local scripts/cloud-preflight.mjs [--before-update] [--build]
+//   --before-update: 新しいプロジェクトで DB 更新の前に実行するとき。マイグレーションが作るもの（room-images）が無くても NG にしない
 // 確かめること:
 //  1. 値の形: 公開用の値に管理用の鍵が混ざっていない／URLが CLOUD_VERIFY_PROJECT_REF のプロジェクトと一致
 //  2. Auth: 公開登録・匿名ログインが閉じている（公開用キーで読める設定）
@@ -27,7 +28,23 @@ export function keyKind(k) {
   return "unknown";
 }
 
+/**
+ * room-images の確認。DB更新（マイグレーション）が作るので、DB更新の前（--before-update）は「無い」のが正常で SKIP（未確認）にする。
+ * DB更新の後（既定）は、無ければ NG。あれば非公開・上限・種類を確かめる。どちらの段階でも、公開になっていれば NG。
+ */
+export function bucketChecks(b, { beforeUpdate = false } = {}) {
+  if (b.error || !b.data) {
+    return [{ name: beforeUpdate ? "Storage: room-images はまだ無い（DB更新で作られる。更新前は正常）" : "Storage: room-images がある（DB更新の後）", pass: beforeUpdate ? null : false, detail: b.error?.message ?? "" }];
+  }
+  return [
+    { name: "Storage: room-images は非公開", pass: b.data.public === false },
+    { name: "Storage: 上限 5MiB・JPEG/PNG/WebP のみ", pass: b.data.file_size_limit === 5242880 && JSON.stringify([...(b.data.allowed_mime_types ?? [])].sort()) === JSON.stringify(["image/jpeg", "image/png", "image/webp"]) },
+  ];
+}
+
 if (import.meta.url === `file://${process.argv[1]}`) {
+  const beforeUpdate = process.argv.includes("--before-update");
+  if (beforeUpdate) console.log("段階: DB更新の前（マイグレーションが作るものは、無くても SKIP）");
   const ref = env.CLOUD_VERIFY_PROJECT_REF;
   const expectUrl = ref ? `https://${ref}.supabase.co` : null;
   ok("CLOUD_VERIFY_PROJECT_REF の形", !!ref && PROJECT_REF.test(ref));
@@ -52,11 +69,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   if (url && env.CLOUD_SUPABASE_SERVICE_ROLE_KEY && expectUrl && url.replace(/\/$/, "") === expectUrl) {
     const admin = createClient(url, env.CLOUD_SUPABASE_SERVICE_ROLE_KEY, { auth: { persistSession: false, autoRefreshToken: false } });
     const b = await admin.storage.getBucket("room-images");
-    if (b.error) ok("Storage: room-images がある（未作成ならDB更新の前は正常）", false, b.error.message);
-    else {
-      ok("Storage: room-images は非公開", b.data.public === false);
-      ok("Storage: 上限 5MiB・JPEG/PNG/WebP のみ", b.data.file_size_limit === 5242880 && JSON.stringify([...(b.data.allowed_mime_types ?? [])].sort()) === JSON.stringify(["image/jpeg", "image/png", "image/webp"]));
-    }
+    for (const r of bucketChecks(b, { beforeUpdate })) ok(r.name, r.pass, r.detail);
     const pub = (await admin.storage.listBuckets()).data?.filter((x) => x.public).map((x) => x.id) ?? [];
     ok("Storage: 公開バケットが無い", pub.length === 0, pub.length ? `公開: ${pub.length}件` : "");
   } else ok("Storage の設定（検証用プロジェクトの管理用キーが必要）", null);
@@ -76,7 +89,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
         ok("DB: storage.operation() がある（署名URL拒否の前提の手がかり）", op === true, op ? "" : "無い場合、20261217000003 が効かない可能性。test:cloud の結果で判断");
         const ver = (await c.query("select current_setting('server_version') v, current_user u")).rows[0];
         ok("DB: 接続ロール", ver.u === "postgres" || ver.u.startsWith("postgres"), `role=${ver.u} server=${ver.v}`);
-        const rls = (await c.query("select count(*)::int n from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public' and c.relkind = 'r' and not c.relrowsecurity")).rows[0].n;
+        const rls = (await c.query("select count(*)::int n from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public' and c.relkind = 'r' and not c.relrowsecurity")).rows[0].n; // 表がまだ無い（DB更新の前）なら 0 件で通る
         ok("DB: public の全テーブルで RLS が有効", rls === 0, rls ? `${rls}件が無効` : "");
       } finally { await c.end(); }
     } catch (e) { ok("DB に接続できた", false, e.message); }

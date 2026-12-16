@@ -63,3 +63,14 @@ test("Codex指摘4: 有効メンバーに届き、対象者に届いたら失敗
   const ok = await assertDeliveredOnlyToActive({ send: async () => { const s = ++seq; control.rec.push(ev(s)); return { data: { seq: s } }; }, control, target: quiet, waitUntil: fakeWait, sleep: async () => {} });
   assert.equal(ok.length, 3);
 });
+
+test("Codex 2回目の指摘: 新しいプロジェクトの DB 更新前は room-images が無くても NG にせず、更新後は無ければ NG", async () => {
+  const { bucketChecks } = await import("../../scripts/cloud-preflight.mjs");
+  const missing = { error: { message: "Bucket not found" }, data: null };
+  assert.deepEqual(bucketChecks(missing, { beforeUpdate: true }).map((r) => r.pass), [null], "更新前: SKIP（未確認）");
+  assert.deepEqual(bucketChecks(missing).map((r) => r.pass), [false], "更新後（既定）: NG");
+  const good = { data: { public: false, file_size_limit: 5242880, allowed_mime_types: ["image/webp", "image/png", "image/jpeg"] } };
+  assert.ok(bucketChecks(good).every((r) => r.pass === true));
+  const pub = { data: { ...good.data, public: true } };
+  assert.ok(bucketChecks(pub, { beforeUpdate: true }).some((r) => r.pass === false), "公開になっていれば、どちらの段階でも NG");
+});

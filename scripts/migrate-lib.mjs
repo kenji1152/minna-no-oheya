@@ -95,6 +95,27 @@ const TX_CONTROL = /^(begin|commit|rollback|end|abort|start\s+transaction|savepo
 // DO の中の動的SQL（execute）は、中身を事前に読める形だけ許す: リテラル（または format の第1引数のリテラル）で、権限の付け外し・コメントだけ。
 const DO_EXECUTE_OK = /^(grant|revoke|comment)\b/;
 
+/**
+ * DO 本体の execute を、式全体で確かめる（Codex 2回目の指摘: 先頭のリテラルだけ見ると、後ろの連結 'trun' || 'cate …' を見逃す）。
+ * 許す形は次の2つだけで、直後は必ず ; で終わる（連結・変数・関数呼び出しの続きなし）:
+ *   execute '<リテラル>';
+ *   execute format('<リテラル>', 変数名, …);
+ * リテラルは1文だけ（; を含まない）・先頭が grant / revoke / comment。
+ */
+function doExecutesAreStatic(t) {
+  const outside = t.replace(/'(?:[^']|'')*'/g, (m) => "'" + "x".repeat(m.length - 2) + "'"); // 位置を保ったまま文字列の中身を消す
+  const re = /\bexecute\b/g;
+  let m;
+  while ((m = re.exec(outside))) {
+    const rest = t.slice(m.index);
+    const shape = /^execute\s+(?:'((?:[^']|'')*)'|format\s*\(\s*'((?:[^']|'')*)'\s*(?:,\s*[a-z_][a-z0-9_]*\s*)*\))\s*;/.exec(rest);
+    if (!shape) return false;
+    const lit = (shape[1] ?? shape[2]).replace(/''/g, "'").trim();
+    if (!DO_EXECUTE_OK.test(lit) || lit.includes(";")) return false;
+  }
+  return true;
+}
+
 export function lintAdditive(sql) {
   let a;
   try { a = analyzeSql(sql); } catch (e) { return [e.message]; }
@@ -105,9 +126,7 @@ export function lintAdditive(sql) {
     const t = doBodyText(body);
     for (const [re, why] of DESTRUCTIVE) if (re.test(t)) out.push(`DO ブロックの中: ${why}`);
     if (/\$[a-z_]*\$/.test(t)) out.push("DO ブロックの中のドル引用（中身を事前に検査できない）");
-    const execs = t.replace(/'(?:[^']|'')*'/g, "''").match(/\bexecute\b/g)?.length ?? 0; // 文字列の外の execute だけ数える
-    const lits = [...t.matchAll(/\bexecute\s+(?:format\s*\(\s*)?'((?:[^']|'')*)'/g)].map((m) => m[1].trim());
-    if (execs !== lits.length || lits.some((l) => !DO_EXECUTE_OK.test(l))) out.push("DO ブロックの中の動的SQL（execute）。中身を事前に検査できる grant/revoke/comment のリテラルだけ許す");
+    if (!doExecutesAreStatic(t)) out.push("DO ブロックの中の動的SQL（execute）。中身を事前に検査できる grant/revoke/comment の、1文だけのリテラル（連結・変数なし）だけ許す");
   }
   return [...new Set(out)];
 }
@@ -166,6 +185,14 @@ export function plan(local, applied, { through } = {}) {
  * 既存の投稿・投稿者・順番の指紋（本文は md5 にして混ぜる。本文そのものは返さない）。
  * messages が無いDB（何も流していない）では null。
  */
+const PROTECTED_TABLES = [
+  ["rooms", "concat_ws('|', t.id, t.name)"],
+  ["room_members", "concat_ws('|', t.room_id, t.participant_id, t.state)"],
+  ["invitations", "concat_ws('|', t.id, t.room_id, t.participant_id, t.state)"],
+  ["access_audit", "t.id::text"],
+  ["room_read_state", "concat_ws('|', t.room_id, t.participant_id, t.last_read_seq)"],
+  ["image_purge_queue", "t.path"],
+];
 export async function snapshot(client) {
   const has = (await client.query("select to_regclass('public.messages') is not null as e")).rows[0].e;
   if (!has) return null;
@@ -180,13 +207,23 @@ export async function snapshot(client) {
   const rooms = (await client.query(`
     select coalesce(json_agg(json_build_object('room_id', room_id, 'count', n, 'max_seq', mx) order by room_id), '[]'::json) as v
     from (select room_id, count(*)::int n, max(seq)::int mx from public.messages group by room_id) x`)).rows[0].v;
-  return { messages: r.messages, messagesDigest: r.digest, participants: p.participants, participantsDigest: p.digest, rooms };
+  // 投稿・参加者以外の既存の記録（部屋・メンバー・招待・変更ログ・既読・画像の宿題）も、行の鍵と状態で指紋を取る（Codex 2回目の指摘）。
+  // 列の追加では変わらないよう、全列ではなく鍵と主要な列だけを使う。まだ無い表は対象外。
+  const tables = {};
+  for (const [name, expr] of PROTECTED_TABLES) {
+    if (!(await client.query(`select to_regclass('public.${name}') is not null as e`)).rows[0].e) continue;
+    const q = (await client.query(`select count(*)::int as n, coalesce(md5(string_agg(${expr}, ',' order by ${expr})), '') as d from public.${name} t`)).rows[0];
+    tables[name] = `${q.n}:${q.d}`;
+  }
+  return { messages: r.messages, messagesDigest: r.digest, participants: p.participants, participantsDigest: p.digest, rooms, tables };
 }
 
 export function sameHistory(before, after) {
   if (!before) return true; // 何も無かったDB
-  return !!after && before.messages === after.messages && before.messagesDigest === after.messagesDigest
-    && before.participants === after.participants && before.participantsDigest === after.participantsDigest;
+  if (!after || before.messages !== after.messages || before.messagesDigest !== after.messagesDigest
+    || before.participants !== after.participants || before.participantsDigest !== after.participantsDigest) return false;
+  // 前にあった表は、後でも同じでなければならない（新しく作られた表は比べない）
+  return Object.entries(before.tables ?? {}).every(([k, v]) => (after.tables ?? {})[k] === v);
 }
 
 /**

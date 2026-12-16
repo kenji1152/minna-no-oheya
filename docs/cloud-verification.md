@@ -72,7 +72,8 @@
 - 即時実行される `DO` ブロックは本体（文字列の中も）まで検査する。中の動的SQL（`execute`）は、事前に読める `grant`/`revoke`/`comment` のリテラルだけ許す。解析できない形（閉じていないドル引用・入れ子のドル引用・組み立てた動的SQL）は拒否
 - マイグレーションの中のトランザクション制御（`BEGIN`・`COMMIT`・`ROLLBACK`・`SAVEPOINT` 等）は拒否する。境界は `db-update` が持つ
 - 1本ずつ1トランザクション。失敗したらその1本は丸ごと巻き戻り、記録もされず、後続は流れない。流した後・**コミットの前**に、自分のトランザクションの中にまだいることと、既存の投稿・投稿者の指紋が同じことを確かめ、違えば巻き戻す（検査をすり抜ける書き換えも残さない）。トランザクションの外に出てしまった場合は「巻き戻った」と書かず、巻き戻っていない可能性を報告する
-- 前後で、既存の投稿（id・部屋・投稿者・`seq`・時刻・本文の md5・返信先）と参加者の指紋を取り、1件でも変われば失敗にする（本文は表示しない）
+- 前後で、既存の投稿（id・部屋・投稿者・`seq`・時刻・本文の md5・返信先）と参加者の指紋に加え、部屋・メンバー・招待・変更ログ・既読・画像の宿題の行の鍵と状態の指紋を取り、1件でも変われば失敗にする（本文は表示しない）
+- `DO` の中の `execute` は式全体を確かめる。`execute '<1文のリテラル>';` か `execute format('<1文のリテラル>', 変数…);` だけで、連結（`||`）・変数だけの実行・複数文は拒否
 - `--confirm <接続先名>` が無いと流さない。接続先名は `db:status` が表示する（Supabase はプロジェクト ref）
 - 接続ロールは `postgres`（Session pooler なら `postgres.<ref>`）。**最初から最後まで同じロールで流す**（リハーサルで、`supabase_admin` が作った表を `postgres` で変更しようとして `must be owner of table messages` で止まることを確認した。この場合も1本目で巻き戻って止まり、履歴は変わらなかった）
 
@@ -80,7 +81,7 @@
 
 ```bash
 cp .env.cloud.example .env.cloud.local && chmod 600 .env.cloud.local   # 値はケンジが入力
-npm run cloud:preflight                                    # 何も変えない。NG が無いこと
+npm run cloud:preflight -- --before-update                 # 何も変えない。NG が無いこと（room-images はDB更新で作るので、ここでは SKIP）
 npm run db:status                                          # target=<ref>、applied=(なし) を確認
 npm run db:update -- apply --confirm <ref> --through 20261216000002   # フェーズ2まで
 npm run cloud:seed -- room                                 # 架空の部屋（表示用AI2名は「未接続」）。出た部屋IDを控える
@@ -91,7 +92,7 @@ npm run db:status                                          # 更新前の指紋�
 npm run db:update -- apply --confirm <ref>                 # 残りのマイグレーションを順に。最後に unchanged=true
 npm run cloud:seed -- history --room <部屋ID> --count 2    # 新しい投稿の seq が 13, 14 と続くこと
 npm run db:update -- apply --confirm <ref>                 # 二度目は「未適用はありません」
-npm run cloud:preflight                                    # room-images が非公開・上限どおり、RLS 全有効
+npm run cloud:preflight                                    # 更新後: room-images が非公開・上限どおり（無ければ NG）、RLS 全有効
 ```
 
 ### 4.2 記録の無い既存のフェーズ2隔離DBを更新する場合

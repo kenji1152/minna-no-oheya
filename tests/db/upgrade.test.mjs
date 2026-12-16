@@ -161,3 +161,34 @@ test("Codex指摘1・2の実行時の守り: 検査を通っても、コミッ�
     assert.ok(!(await readApplied(d4.setup)).some((a) => a.version === "29990101000002"), "記録はしない");
   } finally { rmSync(dir, { recursive: true, force: true }); await d4.drop(); }
 });
+
+test("Codex 2回目の指摘: 投稿以外の既存の記録（招待・メンバー・部屋・変更ログ）が消える・変わる場合も、コミット前に巻き戻す", async () => {
+  const d5 = await createTestDb({ migrateThrough: null });
+  const dir = mkdtempSync(path.join(tmpdir(), "minna-mig-"));
+  try {
+    await applyPending(d5.setup, listLocalMigrations());
+    const f5 = await seedFixture(d5);
+    await d5.setup.query("select public.admin_prepare_invitation($1, 'fictional-invite', '架空の招待')", [f5.roomA]);
+    const s0 = await snapshot(d5.setup);
+    assert.ok(s0.tables.invitations.startsWith("1:") && s0.tables.room_members && s0.tables.rooms && s0.tables.access_audit, "招待・メンバー・部屋・変更ログも指紋に入る");
+    const cases = {
+      invitations: "update public.invitations set state = 'revoked'",
+      room_members: "update public.room_members set state = 'left' where state = 'active'",
+      rooms: "update public.rooms set name = name || '!'",
+      access_audit: "delete from public.access_audit",
+    };
+    let n = 0;
+    for (const [table, body] of Object.entries(cases)) {
+      const v = `2999010100001${n++}`;
+      writeFileSync(path.join(dir, `${v}_sneaky.sql`), `create function public.sneaky_${n}() returns void language plpgsql as $$ begin set local session_replication_role = replica; ${body}; end $$;\nselect public.sneaky_${n}();\n`);
+      const mine = listLocalMigrations(dir);
+      assert.deepEqual(lintAdditive(mine[0].sql), [], `${table}: 検査では見えない経路`);
+      await assert.rejects(applyPending(d5.setup, mine), (e) => e.contained === true && /指紋が変わる/.test(e.message), table);
+      rmSync(path.join(dir, `${v}_sneaky.sql`));
+    }
+    assert.ok(sameHistory(s0, await snapshot(d5.setup)), "どの書き換えも残っていない");
+    // 列の追加だけなら指紋は変わらない（追加のマイグレーションは通る）
+    writeFileSync(path.join(dir, "29990101000020_add_column.sql"), "alter table public.invitations add column note text;\nalter table public.rooms add column theme text default 'default';\n");
+    assert.deepEqual(await applyPending(d5.setup, listLocalMigrations(dir)), ["29990101000020"]);
+  } finally { rmSync(dir, { recursive: true, force: true }); await d5.drop(); }
+});

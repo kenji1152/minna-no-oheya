@@ -117,3 +117,21 @@ test("Codex指摘2: マイグレーションの中のトランザクション制
   // 関数本体の begin/end や、文字列・コメントの中の語は止めない
   assert.deepEqual(lintAdditive("create function public.f() returns void language plpgsql as $$ begin perform 1; end $$; -- commit\ncomment on table public.messages is 'commit';"), []);
 });
+
+test("Codex 2回目の指摘: execute は式全体を確かめる（許可したリテラルの後ろの連結・複数文・変数も止める）", () => {
+  for (const bad of [
+    "DO $$ BEGIN EXECUTE 'comment on table public.messages is ''x''; ' || 'trun' || 'cate public.invitations cascade'; END $$;", // 指摘の例
+    "DO $$ BEGIN EXECUTE 'grant select on public.rooms to authenticated' || ''; END $$;",
+    "DO $$ BEGIN EXECUTE format('revoke all on function %s from public', f) || '; select 1'; END $$;",
+    "DO $$ BEGIN EXECUTE 'grant select on public.rooms to authenticated; select 1'; END $$;",                           // 1つのリテラルに複数文
+    "DO $$ BEGIN EXECUTE format('grant execute on function %s to service_role', upper(f)); END $$;",                   // 引数に関数呼び出し
+    "DO $$ BEGIN EXECUTE 'grant select on public.rooms to authenticated' END $$;",                                      // ; で終わらない
+    "DO $$ DECLARE q text; BEGIN q := 'grant select on public.rooms to anon'; EXECUTE q; END $$;",
+  ]) assert.ok(lintAdditive(bad).length > 0, bad);
+  for (const ok of [
+    "DO $$ BEGIN EXECUTE 'grant select on public.rooms to authenticated'; END $$;",
+    "DO $$ DECLARE f text := 'public.f()'; BEGIN EXECUTE format('revoke all on function %s from public, anon', f); EXECUTE format('grant execute on function %s to service_role', f); END $$;",
+  ]) assert.deepEqual(lintAdditive(ok), [], ok);
+  const phase2 = listLocalMigrations().find((m) => m.version === "20261216000001");
+  assert.deepEqual(lintAdditive(phase2.sql), [], "既存のフェーズ2（DO で権限の付け外し）は通る");
+});
