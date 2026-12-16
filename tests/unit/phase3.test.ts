@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { firstUnreadSeq, othersReadSeq, readTarget, showRead } from "../../lib/read-state.ts";
-import { canRetract, idsToRefresh, mergeQuoteCache, pickQuoteSource, quotePreview, QUOTE_MAX, RETRACTED_TEXT, RETRACT_WINDOW_MS } from "../../lib/quote.ts";
+import { canRetract, idsToRefresh, mergeQuoteCache, trackInflight, pickQuoteSource, quotePreview, QUOTE_MAX, RETRACTED_TEXT, RETRACT_WINDOW_MS } from "../../lib/quote.ts";
 import { STAMPS, STAMP_KEYS, stampOf } from "../../lib/stamps.ts";
 import { RoomController, type Message, type Outgoing } from "../../lib/room-controller.ts";
 import { applyRows, createSyncState, visibleRows } from "../../lib/sync.ts";
@@ -203,4 +203,22 @@ test("初回取得中の引用元: 取消通知の取り直しの対象に含ま
   cache = mergeQuoteCache(cache, [stale]);
   assert.equal(quotePreview(pickQuoteSource(undefined, cache.m9)), RETRACTED_TEXT);
   assert.ok(!JSON.stringify(cache).includes("取消前の本文"));
+});
+
+test("取得中の記録: 古い取得が遅れて終わっても、同じIDで始まった新しい取得の記録は消えない（Codex指摘P2）", () => {
+  const map = new Map<string, object>();
+  const releaseA = trackInflight(map, ["m1", "m2"], {}); // 取得A
+  const releaseB = trackInflight(map, ["m1", "m3"], {}); // 同じIDで始まった取得B（Aの登録を引き継ぐ）
+  // Aの破棄（cleanup）→ Aの完了が遅れて届く、の順で release が呼ばれても
+  releaseA(); releaseA();
+  assert.deepEqual([...map.keys()].sort(), ["m1", "m3"], "Bが登録した m1・m3 は残る。Aだけの m2 は消える");
+  // その状態で取消通知が来ても、m1 は取り直しの対象に入る
+  assert.deepEqual(idsToRefresh([], map.keys()).sort(), ["m1", "m3"]);
+  releaseB();
+  assert.equal(map.size, 0, "Bが終われば消える");
+  releaseB();
+  assert.equal(map.size, 0);
+  // 通常: 1つの取得は、終わったら自分の分だけ消える
+  const r1 = trackInflight(map, ["a"], {}); const r2 = trackInflight(map, ["b"], {});
+  r1(); assert.deepEqual([...map.keys()], ["b"]); r2(); assert.equal(map.size, 0);
 });

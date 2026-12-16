@@ -50,3 +50,19 @@ export function pickQuoteSource<T extends { deleted_at?: string | null }>(loaded
 export function idsToRefresh(cached: Iterable<string>, inflight: Iterable<string>): string[] {
   return [...new Set([...cached, ...inflight])];
 }
+
+/**
+ * 初回取得中の引用元の記録。取得ごとに自分の目印（token）で登録し、自分が登録したものだけを消す。
+ * 古い取得が遅れて終わっても、同じIDで始まった新しい取得の記録は消えない。
+ */
+export type InflightMap = Map<string, object>;
+export function trackInflight(map: InflightMap, ids: Iterable<string>, token: object): () => void {
+  const mine = [...ids];
+  for (const id of mine) map.set(id, token);
+  let released = false;
+  return () => { // 何度呼んでも、自分の登録だけを一度だけ消す
+    if (released) return;
+    released = true;
+    for (const id of mine) if (map.get(id) === token) map.delete(id);
+  };
+}
