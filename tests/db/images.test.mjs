@@ -137,3 +137,25 @@ test("画像の関数・テーブル権限: anonは呼べない。内部の部�
   await denied(q(f.authA, "delete from public.image_purge_queue"), /permission denied/);
   await denied(q(f.authA, "update public.messages set image_path = null"), /permission denied/);
 });
+
+// storage-api は、各リクエストの操作名を DB のセッション変数 storage.operation に入れてからポリシーを評価する。
+// ここではその値を手で入れて、ポリシー側の拒否を確かめる（本物の署名発行は tests/real/phase3.test.mjs）。
+const asOp = (sub, op, sql, args = []) => asUser(db.setup, { sub }, async (c) => { await c.query("select set_config('storage.operation', $1, true)", [op]); return (await c.query(sql, args)).rows; });
+
+test("署名URL: 発行・利用の操作（sign / sign_many / sign_upload_url）はポリシーが拒否する。通常の取得・アップロードは通る（Codex統合レビューP1）", async () => {
+  const p = pathFor(f.roomA, f.pA); await put(p);
+  await sendImage(f.authA, f.roomA, p); // 送信済みにして、相手（有効メンバー）にも見える状態にする
+  const sel = "select name from storage.objects where bucket_id='room-images' and name=$1";
+  for (const op of ["storage.object.get_authenticated", "storage.object.info_authenticated", "storage.object.list", ""]) {
+    assert.equal((await asOp(f.authA, op, sel, [p])).length, 1, `通常の操作 ${JSON.stringify(op)} は見える`);
+    assert.equal((await asOp(f.authB, op, sel, [p])).length, 1, `相手（有効メンバー）も、通常の操作なら見える`);
+  }
+  for (const op of ["storage.object.sign", "storage.object.sign_many", "storage.object.sign_upload_url", "storage.object.get_signed", "storage.render.image_sign"]) {
+    assert.equal((await asOp(f.authA, op, sel, [p])).length, 0, `署名の操作 ${op} は、自分のものでも見えない = 署名を発行できない`);
+    assert.equal((await asOp(f.authB, op, sel, [p])).length, 0, `署名の操作 ${op} は、相手でも見えない`);
+  }
+  const ins = "insert into storage.objects (bucket_id, name, metadata) values ('room-images', $1, '{\"size\":1,\"mimetype\":\"image/png\"}')";
+  await asOp(f.authA, "storage.object.upload_authenticated", ins, [pathFor(f.roomA, f.pA)]); // 通常のアップロード
+  await denied(asOp(f.authA, "storage.object.sign_upload_url", ins, [pathFor(f.roomA, f.pA)]), /row-level security/); // 署名つきアップロードURLの発行
+  await denied(asOp(f.authA, "storage.object.upload_signed", ins, [pathFor(f.roomA, f.pA)]), /row-level security/);
+});

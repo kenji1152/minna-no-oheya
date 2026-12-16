@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { firstUnreadSeq, othersReadSeq, readTarget, showRead } from "../../lib/read-state.ts";
-import { canRetract, quotePreview, QUOTE_MAX, RETRACTED_TEXT, RETRACT_WINDOW_MS } from "../../lib/quote.ts";
+import { canRetract, mergeQuoteCache, pickQuoteSource, quotePreview, QUOTE_MAX, RETRACTED_TEXT, RETRACT_WINDOW_MS } from "../../lib/quote.ts";
 import { STAMPS, STAMP_KEYS, stampOf } from "../../lib/stamps.ts";
 import { RoomController, type Message, type Outgoing } from "../../lib/room-controller.ts";
 import { applyRows, createSyncState, visibleRows } from "../../lib/sync.ts";
@@ -166,4 +166,26 @@ test("スタンプ・返信つきの送信: 内容がそのままRPCに渡り、
   assert.deepEqual(calls.sent.map((s) => [s.kind, s.body, s.replyToId]), [["stamp", "party", "m1"], ["stamp", "party", "m1"]]);
   await ctl.send("ふつうの本文");
   assert.deepEqual(calls.sent[2], { kind: "text", body: "ふつうの本文" }, "文字列は本文として送る（従来どおり）");
+});
+
+test("引用の控え: 応答が「取消後→取消前」の順に届いても、取消済みは後戻りしない。どの更新経路でも本文は戻らない（Codex統合レビューP2）", () => {
+  type Q = { id: string; body: string; kind: string; deleted_at: string | null };
+  const live: Q = { id: "m1", body: "取消前の本文", kind: "text", deleted_at: null };
+  const gone: Q = { id: "m1", body: "", kind: "text", deleted_at: "2026-12-16T00:00:00Z" };
+  // 取消後の応答 → あとから取消前の応答（遅れて到着）
+  let cache = mergeQuoteCache<Q>({}, [gone]);
+  cache = mergeQuoteCache(cache, [live]);
+  assert.equal(cache.m1.deleted_at, gone.deleted_at, "取消前の古い行で上書きされない");
+  assert.equal(quotePreview(cache.m1), RETRACTED_TEXT);
+  assert.ok(!JSON.stringify(cache).includes("取消前の本文"));
+  // 通常の順序（取消前 → 取消後）は取消が反映される。取消前どうし・別IDは普通に更新される
+  assert.equal(mergeQuoteCache<Q>({ m1: live }, [gone]).m1.deleted_at, gone.deleted_at);
+  assert.equal(mergeQuoteCache<Q>({ m1: live }, [{ ...live, body: "同じ" }]).m1.body, "同じ");
+  assert.equal(mergeQuoteCache<Q>({ m1: gone }, [{ ...live, id: "m2" }]).m2.body, "取消前の本文");
+  // 読み込み中の行と控えのどちらかが取消済みなら、取消済みを採る（返信プレビューも同じ参照元）
+  assert.equal(pickQuoteSource(live, gone)?.deleted_at, gone.deleted_at);
+  assert.equal(pickQuoteSource(gone, live)?.deleted_at, gone.deleted_at);
+  assert.equal(pickQuoteSource(live, undefined)?.body, "取消前の本文");
+  assert.equal(pickQuoteSource(undefined, live)?.body, "取消前の本文");
+  assert.equal(pickQuoteSource(undefined, undefined), undefined);
 });

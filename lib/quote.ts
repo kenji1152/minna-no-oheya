@@ -24,3 +24,24 @@ export function canRetract(m: { sender_id: string; created_at: string; deleted_a
   if (m.sender_id !== meId || m.deleted_at) return false;
   return now - new Date(m.created_at).getTime() <= RETRACT_WINDOW_MS;
 }
+
+/**
+ * 引用元の控え（読み込み範囲の外にある投稿）に、取り直した行を入れる。取消は後戻りしない:
+ * すでに取消済みの行を、取消前の古い行（遅れて届いた応答）で置き換えない（lib/sync.ts の applyRows と同じ規則）。
+ */
+export function mergeQuoteCache<T extends { id: string; deleted_at?: string | null }>(prev: Record<string, T>, rows: T[]): Record<string, T> {
+  const next = { ...prev };
+  for (const r of rows) {
+    const cur = next[r.id];
+    if (cur?.deleted_at && !r.deleted_at) continue;
+    next[r.id] = r;
+  }
+  return next;
+}
+
+/** 控えと、いま読み込んでいる行のどちらかが取消済みなら、取消済みのほうを採る（どの順序で届いても、本文は戻らない）。 */
+export function pickQuoteSource<T extends { deleted_at?: string | null }>(loaded: T | undefined, cached: T | undefined): T | undefined {
+  if (loaded?.deleted_at) return loaded;
+  if (cached?.deleted_at) return cached;
+  return loaded ?? cached;
+}

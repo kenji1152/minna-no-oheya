@@ -134,3 +134,35 @@ test("無効化: 新機能にも即座に効く（既読の閲覧・書き込み
   await reactivateMember(admin, miki.participantId, R.room.id);
   assert.ok(!(await m.client.storage.from(BUCKET).download(path)).error, "再有効化で画像が見える");
 });
+
+test("実Storage: 署名URLは発行できず（閲覧・複数・アップロード用）、無効化・未認証では画像を取れない。通常の認証付き取得は使える（Codex統合レビューP1）", async () => {
+  const png = makePng(12, 12);
+  const path = `${R.room.id}/${kenji.participantId}/${randomUUID()}.png`;
+  assert.ok(!(await k.client.storage.from(BUCKET).upload(path, new Blob([png], { type: "image/png" }), { contentType: "image/png" })).error);
+  const img = await rpc(k, "send_image", { p_room_id: R.room.id, p_client_message_id: randomUUID(), p_path: path });
+  assert.ok(!img.error, img.error?.message);
+  const origin = new URL(k.client.storage.url).origin;
+  // 通常の認証付き取得は、送信者・相手の両方で使える
+  for (const c of [k, m]) assert.ok(!(await c.client.storage.from(BUCKET).download(path)).error, "通常の認証付き取得は使える");
+  // 署名URLの発行は、送信者・相手の両方で拒否される（有効メンバーでも発行できない）
+  for (const [who, c] of [["送信者", k], ["相手", m]]) {
+    const one = await c.client.storage.from(BUCKET).createSignedUrl(path, 600);
+    assert.ok(one.error && !one.data?.signedUrl, `${who}: 署名URLの発行は拒否される (${one.error?.message})`);
+    const many = await c.client.storage.from(BUCKET).createSignedUrls([path], 600);
+    assert.ok(many.error || (many.data ?? []).every((x) => !x.signedUrl), `${who}: 複数の署名URLも発行されない`);
+    const up = await c.client.storage.from(BUCKET).createSignedUploadUrl(`${R.room.id}/${c === k ? kenji.participantId : miki.participantId}/${randomUUID()}.png`);
+    assert.ok(up.error && !up.data?.signedUrl, `${who}: 署名つきアップロードURLも発行できない`);
+  }
+  // 署名つきの取得経路（/object/sign/…?token=…）は、でたらめなトークンでは取れない
+  const forged = await fetch(`${origin}/storage/v1/object/sign/${BUCKET}/${path}?token=forged`);
+  assert.notEqual(forged.status, 200, "署名つきの経路は、トークンなしで取れない");
+  // 未認証（anon）・ログインなしでは取れない
+  assert.ok((await anonClient().storage.from(BUCKET).download(path)).error, "anonは取れない");
+  assert.notEqual((await fetch(`${origin}/storage/v1/object/authenticated/${BUCKET}/${path}`)).status, 200, "ログインなしの直接アクセスは取れない");
+  // 無効化後は、通常の取得も取れない。再有効化で戻る
+  await deactivateMember(admin, miki.participantId);
+  assert.ok((await m.client.storage.from(BUCKET).download(path)).error, "無効化後は取れない");
+  assert.ok((await m.client.storage.from(BUCKET).createSignedUrl(path, 600)).error, "無効化後は署名も発行できない");
+  await reactivateMember(admin, miki.participantId, R.room.id);
+  assert.ok(!(await m.client.storage.from(BUCKET).download(path)).error, "再有効化で通常の取得が戻る");
+});

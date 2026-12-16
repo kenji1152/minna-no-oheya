@@ -7,7 +7,7 @@ import { dayKeyJst, formatDayJst, formatTimeJst, MAX_BODY, validateBody } from "
 import { MSG_COLS } from "@/lib/columns";
 import { STAMPS, stampOf } from "@/lib/stamps";
 import { checkImage, classifyImageError, IMAGE_BUCKET, IMAGE_ERROR_TEXT, imagePath, type ImageFetch } from "@/lib/image";
-import { canRetract, quotePreview, RETRACTED_TEXT } from "@/lib/quote";
+import { canRetract, mergeQuoteCache, pickQuoteSource, quotePreview, RETRACTED_TEXT } from "@/lib/quote";
 import { firstUnreadSeq, othersReadSeq, readTarget, showRead } from "@/lib/read-state";
 
 export type Person = { id: string; kind: "human" | "agent"; display_name: string; avatar_key: string; status: string; former?: boolean };
@@ -126,7 +126,7 @@ export function Chat(props: {
     const ids = extraIdsRef.current;
     if (ids.length === 0) return;
     const { data, error } = await supabase.from("messages").select(MSG_COLS).eq("room_id", room.id).in("id", ids);
-    if (!error && data) setExtra((e) => ({ ...e, ...Object.fromEntries((data as Msg[]).map((m) => [m.id, m])) }));
+    if (!error && data) setExtra((e) => mergeQuoteCache(e, data as Msg[]));
   }, [supabase, room.id]);
 
   const downloadImage = useCallback(async (path: string): Promise<ImageFetch> => {
@@ -336,12 +336,12 @@ export function Chat(props: {
     let off = false;
     void supabase.from("messages").select(MSG_COLS).eq("room_id", room.id).in("id", [...want]).then(({ data }) => {
       if (off || !data) return;
-      setExtra((e) => ({ ...e, ...Object.fromEntries((data as Msg[]).map((m) => [m.id, m])) }));
+      setExtra((e) => mergeQuoteCache(e, data as Msg[]));
     });
     return () => { off = true; };
   }, [shown, livePending, loadedById, extra, supabase, room.id]);
   extraIdsRef.current = Object.keys(extra);
-  const lookup = (id: string): Msg | undefined => loadedById.get(id) ?? extra[id];
+  const lookup = (id: string): Msg | undefined => pickQuoteSource(loadedById.get(id), extra[id]);
   // 返信しようとしている投稿が、相手に取り消されたら、返信バーを閉じる（取消前の本文を残さない）
   const replyLive = replyTo ? lookup(replyTo.id) : undefined;
   const replyGone = !!replyLive?.deleted_at;
