@@ -34,3 +34,16 @@ export function readTarget(opts: { visible: boolean; atBottom: boolean; lastCont
   if (!opts.visible || !opts.atBottom) return null;
   return opts.lastContiguous > opts.sent ? opts.lastContiguous : null;
 }
+
+/**
+ * 既読の位置を取り込む。参加者ごとに last_read_seq の最大値を保つ（既読は増えるだけ）。
+ * 取得の応答と read_updated の通知のどちらが先に届いても、新しい位置が古い位置で後戻りしない。
+ */
+export function mergeReads<T extends { participant_id: string; last_read_seq: number }>(prev: readonly T[], incoming: readonly T[]): T[] {
+  const byId = new Map<string, T>();
+  for (const r of [...prev, ...incoming]) {
+    const cur = byId.get(r.participant_id);
+    if (!cur || r.last_read_seq > cur.last_read_seq) byId.set(r.participant_id, r);
+  }
+  return [...byId.values()];
+}

@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { firstUnreadSeq, othersReadSeq, readTarget, showRead } from "../../lib/read-state.ts";
+import { firstUnreadSeq, mergeReads, othersReadSeq, readTarget, showRead } from "../../lib/read-state.ts";
 import { canRetract, idsToRefresh, mergeQuoteCache, trackInflight, pickQuoteSource, quotePreview, QUOTE_MAX, RETRACTED_TEXT, RETRACT_WINDOW_MS } from "../../lib/quote.ts";
 import { STAMPS, STAMP_KEYS, stampOf } from "../../lib/stamps.ts";
 import { RoomController, type Message, type Outgoing } from "../../lib/room-controller.ts";
@@ -221,4 +221,23 @@ test("取得中の記録: 古い取得が遅れて終わっても、同じIDで�
   // 通常: 1つの取得は、終わったら自分の分だけ消える
   const r1 = trackInflight(map, ["a"], {}); const r2 = trackInflight(map, ["b"], {});
   r1(); assert.deepEqual([...map.keys()], ["b"]); r2(); assert.equal(map.size, 0);
+});
+
+test("既読の取り込み: 古い取得応答が通知より後に届いても、新しい既読位置は後戻りしない（Codex指摘P2）", () => {
+  type R = { participant_id: string; last_read_seq: number };
+  const me = "p-me", other = "p-other";
+  // 取得（位置5を読んだ）→ そのあと read_updated（位置9）が反映 → 古い取得応答（5）が遅れて届く
+  let reads: R[] = [{ participant_id: me, last_read_seq: 3 }];
+  const stale: R[] = [{ participant_id: me, last_read_seq: 3 }, { participant_id: other, last_read_seq: 5 }];
+  reads = mergeReads(reads, [{ participant_id: other, last_read_seq: 9 }]);   // 通知
+  reads = mergeReads(reads, stale);                                           // 遅れて届いた古い応答
+  assert.equal(othersReadSeq(reads, me), 9, "相手の既読位置は9のまま（5に戻らない）");
+  assert.equal(showRead({ seq: 8, sender_id: me }, me, othersReadSeq(reads, me)), true, "表示済みの「既読」は消えない");
+  // 通常の順序: 取得（5）→ 通知（9）で更新される。新しい取得（12）でも更新される
+  assert.equal(othersReadSeq(mergeReads(mergeReads([], stale), [{ participant_id: other, last_read_seq: 9 }]), me), 9);
+  assert.equal(othersReadSeq(mergeReads(reads, [{ participant_id: other, last_read_seq: 12 }]), me), 12);
+  // 同じ位置は重複しない。参加者ごとに1行
+  assert.equal(mergeReads(reads, reads).length, 2);
+  // 自分の位置も、後戻りしない
+  assert.equal(mergeReads([{ participant_id: me, last_read_seq: 7 }], [{ participant_id: me, last_read_seq: 4 }])[0].last_read_seq, 7);
 });
