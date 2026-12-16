@@ -23,3 +23,16 @@ export const IMAGE_ERROR_TEXT = { empty: "空のファイルは送れません",
 
 /** 置き場のパス。<部屋ID>/<自分のID>/<UUID>.<拡張子>（DBのポリシーと同じ形）。 */
 export const imagePath = (roomId: string, participantId: string, id: string, ext: string) => `${roomId}/${participantId}/${id}.${ext}`;
+
+/** 画像の取得結果。権限がない（取れない前提）のか、通信の一時的な失敗（取り直せる）のかを分ける。 */
+export type ImageFetch = { kind: "ok"; blob: Blob } | { kind: "denied" } | { kind: "retry" };
+/**
+ * 置き場の応答エラーを分類する。HTTPの状態が 400/401/403/404 なら「権限がない（または無い）」＝取り直さない。
+ * 状態が無い（通信できなかった）・5xx・408・429 などは一時的な失敗＝通信復帰・再表示・操作で取り直す。
+ */
+export function classifyImageError(err: unknown): "denied" | "retry" {
+  const e = err as { status?: unknown; statusCode?: unknown } | null | undefined;
+  const raw = e?.status ?? e?.statusCode;
+  const s = typeof raw === "string" ? Number(raw) : typeof raw === "number" ? raw : NaN;
+  return s === 400 || s === 401 || s === 403 || s === 404 ? "denied" : "retry";
+}

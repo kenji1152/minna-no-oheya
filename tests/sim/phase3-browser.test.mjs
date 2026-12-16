@@ -265,3 +265,41 @@ test("取消の反映: 返信しようとしている投稿を相手が取り消
   assert.ok(await gone(b.page, secret), "返信バーを含め、Bの画面に取消前の本文が残らない");
   assert.ok(await hasText(b.page, "返信しようとしていた投稿は取り消されました"));
 });
+
+test("画像の取り直し: 通信障害で取れなくても、回線が戻る（online）・再表示・「再読み込み」で表示される。権限なしは表示せず、取り直さない", { skip }, async () => {
+  const a = await login(users[0]), b = await login(users[1]);
+  const png = makePng(24, 18);
+  const sendPng = async () => a.page.locator('[data-testid="image-input"]').setInputFiles({ name: "p.png", mimeType: "image/png", buffer: png });
+  const STORE = /\/storage\/v1\/object\//;
+  const shown = (p) => p.locator('[data-testid="chat-image"]').evaluateAll((l) => l.filter((i) => i.naturalWidth === 24).length);
+  // 1) 通信障害（接続できない）→ 失敗表示 → 回線が戻って online で取れる
+  await b.page.route(STORE, (r) => r.abort("internetdisconnected"));
+  await sendPng();
+  await b.page.waitForSelector('[data-testid="image-failed"]', { timeout: 10000 });
+  assert.equal(await b.page.locator('[data-testid="chat-image"]').count(), 0);
+  await b.page.unroute(STORE);
+  await b.page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await b.page.waitForSelector('[data-testid="chat-image"]', { timeout: 10000 });
+  assert.equal(await shown(b.page), 1, "online で取り直して表示された");
+  assert.equal(await b.page.locator('[data-testid="image-failed"]').count(), 0);
+  // 2) 5xx → 失敗表示 → 回線が戻ってから「再読み込み」の操作で取れる（画面の再表示では取り直さない場面の保険）
+  await b.page.route(STORE, (r) => r.fulfill({ status: 503, contentType: "application/json", body: '{"message":"unavailable"}' }));
+  await sendPng();
+  await b.page.waitForFunction(() => document.querySelectorAll('[data-testid="image-failed"]').length === 1, null, { timeout: 10000 });
+  await b.page.unroute(STORE);
+  await b.page.locator('[data-testid="image-retry"]').click();
+  await b.page.waitForFunction(() => document.querySelectorAll('[data-testid="chat-image"]').length === 2, null, { timeout: 10000 });
+  assert.equal(await shown(b.page), 2, "再読み込みの操作で取れた。先に出ていた写真は消えない");
+  // 3) 権限がない（404/403）→ 表示しない・再読み込みの操作も出さない・online でも取りに行かない
+  let hits = 0;
+  await b.page.route(STORE, (r) => { hits += 1; return r.fulfill({ status: 403, contentType: "application/json", body: '{"statusCode":"403","error":"Unauthorized","message":"denied"}' }); });
+  await sendPng();
+  await b.page.waitForSelector('[data-testid="image-denied"]', { timeout: 10000 });
+  assert.equal(await b.page.locator('[data-testid="image-retry"]').count(), 0, "権限なしに再読み込みは出さない");
+  assert.equal(await shown(b.page), 2, "権限なしの写真は表示されない");
+  const before = hits;
+  await b.page.evaluate(() => { window.dispatchEvent(new Event("online")); window.dispatchEvent(new Event("pageshow")); });
+  await sleep(1200);
+  assert.equal(hits, before, "権限なしの写真は、通信が戻っても取りに行かない");
+  assert.equal(await b.page.locator('[data-testid="image-denied"]').count(), 1);
+});

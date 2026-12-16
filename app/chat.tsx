@@ -6,7 +6,7 @@ import { RoomController, type Outgoing } from "@/lib/room-controller";
 import { dayKeyJst, formatDayJst, formatTimeJst, MAX_BODY, validateBody } from "@/lib/format";
 import { MSG_COLS } from "@/lib/columns";
 import { STAMPS, stampOf } from "@/lib/stamps";
-import { checkImage, IMAGE_BUCKET, IMAGE_ERROR_TEXT, imagePath } from "@/lib/image";
+import { checkImage, classifyImageError, IMAGE_BUCKET, IMAGE_ERROR_TEXT, imagePath, type ImageFetch } from "@/lib/image";
 import { canRetract, quotePreview, RETRACTED_TEXT } from "@/lib/quote";
 import { firstUnreadSeq, othersReadSeq, readTarget, showRead } from "@/lib/read-state";
 
@@ -31,19 +31,31 @@ function Avatar({ p, small }: { p: Person; small?: boolean }) {
 }
 
 // 画像は非公開の置き場から、ログイン中の自分の権限でダウンロードして表示する（長く使える公開URLは作らない）。
-function ChatImage({ path, download }: { path: string; download: (p: string) => Promise<Blob | null> }) {
+// 一時的な通信障害で失敗したら、通信復帰・画面の再表示（tick が増える）や「再読み込み」の操作で取り直す。権限がない場合は取り直さず、表示しないままにする。
+function ChatImage({ path, download, tick }: { path: string; download: (p: string) => Promise<ImageFetch>; tick: number }) {
   const [url, setUrl] = useState<string | null>(null);
-  const [failed, setFailed] = useState(false);
+  const [state, setState] = useState<"loading" | "retry" | "denied" | "ok">("loading");
+  const [manual, setManual] = useState(0);
+  const stateRef = useRef(state);
+  stateRef.current = state;
   useEffect(() => {
-    let off = false; let made: string | null = null;
-    void download(path).then((b) => {
+    if (stateRef.current === "ok" || stateRef.current === "denied") return; // 取れた・権限なしのものは取り直さない
+    let off = false;
+    setState("loading");
+    void download(path).then((r) => {
       if (off) return;
-      if (!b) { setFailed(true); return; }
-      made = URL.createObjectURL(b); setUrl(made);
+      if (r.kind !== "ok") { setState(r.kind); return; }
+      setUrl(URL.createObjectURL(r.blob)); setState("ok");
     });
-    return () => { off = true; if (made) URL.revokeObjectURL(made); };
-  }, [path, download]);
-  if (failed) return <div className="bubble retracted" data-testid="image-failed">写真を表示できません</div>;
+    return () => { off = true; };
+  }, [path, download, tick, manual]);
+  useEffect(() => () => { if (url) URL.revokeObjectURL(url); }, [url]); // 表示中の画像のURLは、差し替え・画面を閉じるときだけ解放する
+  if (state === "denied") return <div className="bubble retracted" data-testid="image-denied">写真を表示できません</div>;
+  if (state === "retry") return (
+    <div className="bubble retracted" data-testid="image-failed">
+      写真を読み込めませんでした <button type="button" className="linkbtn" data-testid="image-retry" onClick={() => setManual((n) => n + 1)}>再読み込み</button>
+    </div>
+  );
   // eslint-disable-next-line @next/next/no-img-element
   return url ? <img className="chat-image" data-testid="chat-image" src={url} alt="送られた写真" /> : <div className="chat-image loading" data-testid="image-loading">写真を読み込み中…</div>;
 }
@@ -76,6 +88,7 @@ export function Chat(props: {
   const [extra, setExtra] = useState<Record<string, Msg>>({}); // 引用元のうち、いま読み込んでいる範囲の外にあるもの
   const myRead0 = props.initialReads.find((r) => r.participant_id === meId)?.last_read_seq ?? 0;
   const [readBase, setReadBase] = useState(myRead0); // 「ここから未読」の基準（画面を開いた時／裏から戻った時の自分の既読位置）
+  const [imgTick, setImgTick] = useState(0);            // 通信復帰・再表示のたびに増やし、取れなかった写真を取り直す
   const [readTick, setReadTick] = useState(0);        // 既読の送信を、失敗・通信復帰のあとにやり直すための合図
   const sentReadRef = useRef(myRead0);                // 既読として送った最大の位置
 
@@ -116,9 +129,12 @@ export function Chat(props: {
     if (!error && data) setExtra((e) => ({ ...e, ...Object.fromEntries((data as Msg[]).map((m) => [m.id, m])) }));
   }, [supabase, room.id]);
 
-  const downloadImage = useCallback(async (path: string) => {
-    const { data, error } = await supabase.storage.from(IMAGE_BUCKET).download(path);
-    return error || !data ? null : data;
+  const downloadImage = useCallback(async (path: string): Promise<ImageFetch> => {
+    try {
+      const { data, error } = await supabase.storage.from(IMAGE_BUCKET).download(path);
+      if (error) return { kind: classifyImageError(error) };
+      return data ? { kind: "ok", blob: data } : { kind: "retry" };
+    } catch { return { kind: "retry" }; } // fetch自体が投げた＝通信できなかった
   }, [supabase]);
 
   // 取り消した画像の実ファイルを消す（送信者本人の権限）。消えたことをDBが確かめてから宿題を外す。失敗しても次回の起動で再試行する。
@@ -218,7 +234,7 @@ export function Chat(props: {
           setReads((rs) => [...rs.filter((r) => r.participant_id !== row.participant_id), row]);
         })
         .subscribe((status) => {
-          if (status === "SUBSCRIBED") { void verifyAccess(); void ctl.sync(); void fetchReads(); void refreshExtra(); setReadTick((t) => t + 1); } // 初回接続・再接続のたびに確認して取り直す
+          if (status === "SUBSCRIBED") { void verifyAccess(); void ctl.sync(); void fetchReads(); void refreshExtra(); setReadTick((t) => t + 1); setImgTick((t) => t + 1); } // 初回接続・再接続のたびに確認して取り直す
           if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") { ctl.setSyncError(true); void verifyAccess(); }
         });
     })();
@@ -227,11 +243,11 @@ export function Chat(props: {
       setVisible(v);
       // 裏から戻ったときは、その時点の自分の既読位置を「未読の基準」にする（離れている間に届いた分に区切りが出る）
       if (!v) setReadBase(sentReadRef.current);
-      if (v) { void verifyAccess(); void ctl.sync(); void fetchReads(); void refreshExtra(); setReadTick((t) => t + 1); }
+      if (v) { void verifyAccess(); void ctl.sync(); void fetchReads(); void refreshExtra(); setReadTick((t) => t + 1); setImgTick((t) => t + 1); }
     };
     const timer = setInterval(() => { if (document.visibilityState === "visible") void verifyAccess(); }, ACCESS_CHECK_MS);
     const { data: sub } = supabase.auth.onAuthStateChange((event) => { if (event === "SIGNED_OUT") void lock(); });
-    const online = () => { if (document.visibilityState === "visible") { void verifyAccess(); void ctl.sync(); void fetchReads(); void refreshExtra(); setReadTick((t) => t + 1); } };
+    const online = () => { if (document.visibilityState === "visible") { void verifyAccess(); void ctl.sync(); void fetchReads(); void refreshExtra(); setReadTick((t) => t + 1); setImgTick((t) => t + 1); } };
     document.addEventListener("visibilitychange", wake);
     window.addEventListener("online", online);
     window.addEventListener("pageshow", online);
@@ -430,7 +446,7 @@ export function Chat(props: {
       return (
         <>
           {quoteView(replyId)}
-          <ChatImage path={m.image_path} download={downloadImage} />
+          <ChatImage path={m.image_path} download={downloadImage} tick={imgTick} />
         </>
       );
     }

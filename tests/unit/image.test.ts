@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { checkImage, IMAGE_MAX_BYTES, imagePath, sniffImage } from "../../lib/image.ts";
+import { checkImage, classifyImageError, IMAGE_MAX_BYTES, imagePath, sniffImage } from "../../lib/image.ts";
 import { fakeGifHead, fakeJpegHead, fakeSvg, fakeWebpHead, makePng } from "../fixtures/fake-image.mjs";
 
 test("画像の種類は、ブラウザの申告ではなく先頭のバイトで判定する（JPEG/PNG/WebPだけ）", () => {
@@ -35,4 +35,12 @@ test("生成した架空のPNGは正しい形式（先頭・IHDR・IEND）", () 
   assert.equal(b.subarray(12, 16).toString(), "IHDR");
   assert.equal(b.readUInt32BE(16), 4); assert.equal(b.readUInt32BE(20), 3);
   assert.equal(b.subarray(b.length - 8, b.length - 4).toString(), "IEND");
+});
+
+test("画像取得エラーの分類: 権限なし・無しは取り直さない／通信できない・5xx・429は取り直す", () => {
+  for (const status of [400, 401, 403, 404, "403", "404"]) assert.equal(classifyImageError({ status }), "denied", String(status));
+  assert.equal(classifyImageError({ statusCode: "400" }), "denied");
+  for (const e of [{ status: 500 }, { status: 502 }, { status: 503 }, { status: 429 }, { status: 408 }, {}, null, undefined, new Error("Failed to fetch"), { originalError: new TypeError("net") }]) {
+    assert.equal(classifyImageError(e), "retry", JSON.stringify(e) ?? String(e));
+  }
 });
