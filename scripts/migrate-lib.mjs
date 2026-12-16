@@ -216,7 +216,37 @@ export async function snapshot(client) {
     const q = (await client.query(`select count(*)::int as n, coalesce(md5(string_agg(${expr}, ',' order by ${expr})), '') as d from public.${name} t`)).rows[0];
     tables[name] = `${q.n}:${q.d}`;
   }
-  return { messages: r.messages, messagesDigest: r.digest, participants: p.participants, participantsDigest: p.digest, rooms, tables };
+  // 処理全体の前後比較（historyKept）用: 開始時にあった参加者と、部屋ごとの採番カウンタ
+  const participantIds = (await client.query("select coalesce(array_agg(id::text order by id), '{}') as v from public.participants")).rows[0].v;
+  const lastSeq = Object.fromEntries((await client.query("select id::text as id, last_seq::bigint::text as v from public.rooms")).rows.map((x) => [x.id, Number(x.v)]));
+  return { messages: r.messages, messagesDigest: r.digest, participants: p.participants, participantsDigest: p.digest, rooms, tables, participantIds, lastSeq };
+}
+
+/**
+ * 処理全体の前後比較（Codex 4回目の指摘）。更新前のアプリを動かしたまま流すと、その間の通常の投稿・既読・退室などで
+ * 表全体の指紋は変わる。ここでは「開始時にあった行」だけを比べる:
+ *  - 開始時の各部屋の最大 seq 以下の投稿（seq は部屋ごとに増える一方なので、これが開始時にあった投稿の全部）が1件も変わらない
+ *  - 開始時にいた参加者が1人も消えず・変わらない
+ *  - 部屋の採番カウンタ（last_seq）が減っていない（増えるのは通常の投稿）
+ * 1本ごとの厳密な比較は applyPending が同じスナップショットの中で行う。
+ */
+export async function historyKept(client, before) {
+  if (!before) return { ok: true, problems: [], newMessages: 0 };
+  const problems = [];
+  const bounds = JSON.stringify(before.rooms.map((x) => ({ room_id: x.room_id, max_seq: x.max_seq })));
+  const m = (await client.query(`
+    select count(*)::int as n,
+           coalesce(md5(string_agg(concat_ws('|', m.id, m.room_id, m.sender_id, m.seq, extract(epoch from m.created_at)::text, md5(m.body), m.reply_to_id), ',' order by m.room_id, m.seq)), '') as d
+    from public.messages m join json_to_recordset($1::json) as b(room_id uuid, max_seq bigint) on b.room_id = m.room_id and m.seq <= b.max_seq`, [bounds])).rows[0];
+  if (m.n !== before.messages || m.d !== before.messagesDigest) problems.push("開始時にあった投稿が変わった・消えた");
+  const p = (await client.query(`
+    select count(*)::int as n, coalesce(md5(string_agg(concat_ws('|', id, kind, display_name, auth_user_id), ',' order by id)), '') as d
+    from public.participants where id = any($1::uuid[])`, [before.participantIds ?? []])).rows[0];
+  if (p.n !== before.participants || p.d !== before.participantsDigest) problems.push("開始時にいた参加者が変わった・消えた");
+  const now = Object.fromEntries((await client.query("select id::text as id, last_seq::bigint::text as v from public.rooms")).rows.map((x) => [x.id, Number(x.v)]));
+  for (const [id, v] of Object.entries(before.lastSeq ?? {})) if (!(id in now) || now[id] < v) problems.push(`部屋 ${id} の採番カウンタが消えた・減った`);
+  const total = (await client.query("select count(*)::int as n from public.messages")).rows[0].n;
+  return { ok: problems.length === 0, problems, newMessages: total - m.n };
 }
 
 export function sameHistory(before, after) {
@@ -232,49 +262,66 @@ export function sameHistory(before, after) {
  * 二重の守り:
  *  - 流す前: lintAdditive（追加だけ・トランザクション制御なし）を、計画（plan）とは別にここでも必ず確かめる
  *  - 流した後・コミットの前: 自分のトランザクションの中にまだいること（目印）と、既存の投稿・投稿者の指紋が同じことを確かめ、違えば巻き戻す
+ * 指紋の前後は REPEATABLE READ の同じスナップショットで取る。更新前のアプリが動いていて、その間に誰かの投稿がコミットされても
+ * それは見えず、違いはマイグレーション自身の変更だけになる（Codex 4回目の指摘）。
+ * 二重実行を防ぐロックは、トランザクションより前にセッション単位で取る（スナップショットが他の実行の適用済みの記録を必ず含むように）。
  */
 export async function applyPending(client, pending, { log = () => {}, lockTimeout = "10s", statementTimeout = "5min", lint = true } = {}) {
   if (lint) {
     const bad = pending.map((m) => ({ file: m.file, v: lintAdditive(m.sql) })).filter((x) => x.v.length);
     if (bad.length) throw Object.assign(new Error(`追加だけではない文があるため、1本も流していません: ${bad.map((b) => `${b.file}: ${b.v.join(" / ")}`).join("; ")}`), { done: [] });
   }
-  await client.query(TRACK_DDL);
   const done = [];
   const inOurTx = async () => {
     try { return (await client.query("select current_setting('minna.migrating', true) as v")).rows[0].v === "on"; }
     catch (e) { return e.code === "25P02"; } // 失敗した自分のトランザクションの中（まだ巻き戻せる）
   };
-  for (const m of pending) {
-    const t0 = Date.now();
-    await client.query("begin");
-    try {
-      await client.query("select set_config('minna.migrating', 'on', true)");
-      await client.query(`set local lock_timeout = '${lockTimeout}'`);
-      await client.query(`set local statement_timeout = '${statementTimeout}'`);
-      // 同時に2人が流さないように（同じDBへの二重実行は、片方が待ってから「適用済み」を見て何もしない）
-      await client.query("select pg_advisory_xact_lock(hashtext('minna-no-oheya:migrate'))");
-      const already = (await client.query("select 1 from supabase_migrations.schema_migrations where version = $1", [m.version])).rowCount;
-      if (already) { await client.query("rollback"); log(`skip ${m.file}（他の実行が先に適用済み）`); continue; }
-      const s0 = await snapshot(client);
-      await client.query(m.sql);
-      if (!(await inOurTx())) throw Object.assign(new Error("マイグレーションの中でトランザクションが終わりました"), { escaped: true });
-      if (!sameHistory(s0, await snapshot(client))) throw new Error("既存の投稿・投稿者・順番の指紋が変わるため、コミットせずに巻き戻しました");
-      await client.query("insert into supabase_migrations.schema_migrations (version, statements, name) values ($1, $2, $3)", [m.version, [m.sql], m.name]);
-      await client.query("commit");
-      done.push(m.version);
-      log(`applied ${m.file} (${Date.now() - t0}ms)`);
-    } catch (e) {
-      const contained = !e.escaped && (await inOurTx());
-      await client.query("rollback").catch(() => {});
-      const err = new Error(contained
-        ? `${m.file} の適用に失敗しました。この1本は巻き戻り、記録もしていません。後続は流していません: ${e.message}`
-        : `${m.file} の適用に失敗しました。マイグレーションの中でトランザクションが終わったため、途中の変更が巻き戻っていない可能性があります（記録はしていません。後続は流していません）。docs/cloud-verification.md §5 で止めてください: ${e.message}`);
-      err.version = m.version; err.done = done; err.contained = contained;
-      throw err;
+  if (!pending.length) return done;
+  // 同時に2人が流さないように（同じDBへの二重実行は、片方が待ってから「適用済み」を見て何もしない）
+  const prevLockTimeout = (await client.query("select current_setting('lock_timeout') as v")).rows[0].v;
+  try {
+    await client.query("select set_config('lock_timeout', $1, false)", [lockTimeout]);
+    await client.query(`select pg_advisory_lock(${MIGRATE_LOCK})`);
+  } catch (e) {
+    throw Object.assign(new Error(`ほかの更新が実行中のため、1本も流していません: ${e.message}`), { done: [] });
+  } finally {
+    await client.query("select set_config('lock_timeout', $1, false)", [prevLockTimeout]).catch(() => {});
+  }
+  try {
+    await client.query(TRACK_DDL); // 記録の表の用意もロックの後（同時に2つ流したときの作成の競合を避ける）
+    for (const m of pending) {
+      const t0 = Date.now();
+      await client.query("begin isolation level repeatable read");
+      try {
+        await client.query("select set_config('minna.migrating', 'on', true)");
+        await client.query(`set local lock_timeout = '${lockTimeout}'`);
+        await client.query(`set local statement_timeout = '${statementTimeout}'`);
+        const already = (await client.query("select 1 from supabase_migrations.schema_migrations where version = $1", [m.version])).rowCount;
+        if (already) { await client.query("rollback"); log(`skip ${m.file}（他の実行が先に適用済み）`); continue; }
+        const s0 = await snapshot(client);
+        await client.query(m.sql);
+        if (!(await inOurTx())) throw Object.assign(new Error("マイグレーションの中でトランザクションが終わりました"), { escaped: true });
+        if (!sameHistory(s0, await snapshot(client))) throw new Error("既存の投稿・投稿者・順番の指紋が変わるため、コミットせずに巻き戻しました");
+        await client.query("insert into supabase_migrations.schema_migrations (version, statements, name) values ($1, $2, $3)", [m.version, [m.sql], m.name]);
+        await client.query("commit");
+        done.push(m.version);
+        log(`applied ${m.file} (${Date.now() - t0}ms)`);
+      } catch (e) {
+        const contained = !e.escaped && (await inOurTx());
+        await client.query("rollback").catch(() => {});
+        const err = new Error(contained
+          ? `${m.file} の適用に失敗しました。この1本は巻き戻り、記録もしていません。後続は流していません: ${e.message}`
+          : `${m.file} の適用に失敗しました。マイグレーションの中でトランザクションが終わったため、途中の変更が巻き戻っていない可能性があります（記録はしていません。後続は流していません）。docs/cloud-verification.md §5 で止めてください: ${e.message}`);
+        err.version = m.version; err.done = done; err.contained = contained;
+        throw err;
+      }
     }
+  } finally {
+    await client.query(`select pg_advisory_unlock(${MIGRATE_LOCK})`).catch(() => {});
   }
   return done;
 }
+const MIGRATE_LOCK = "hashtext('minna-no-oheya:migrate')";
 
 /** 記録の無いDBに、目印で確かめた版だけ「適用済み」の記録を付ける（SQLは流さない）。 */
 export async function baseline(client, local, through, { log = () => {} } = {}) {

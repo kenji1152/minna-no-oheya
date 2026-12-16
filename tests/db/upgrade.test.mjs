@@ -8,7 +8,8 @@ import { randomUUID } from "node:crypto";
 import { cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { MIGRATIONS_DIR, applyPending, baseline, lintAdditive, listLocalMigrations, plan, readApplied, sameHistory, snapshot } from "../../scripts/migrate-lib.mjs";
+import pg from "pg";
+import { MIGRATIONS_DIR, applyPending, baseline, historyKept, lintAdditive, listLocalMigrations, plan, readApplied, sameHistory, snapshot } from "../../scripts/migrate-lib.mjs";
 import { asUser, createTestDb, seedFixture } from "./harness.mjs";
 
 const PHASE2_LAST = "20261216000002"; // フェーズ2の最後の版（author_profiles）
@@ -214,4 +215,85 @@ test("Codex 3回目の指摘: 採番カウンタ（rooms.last_seq）を巻き戻
     const n = await asUser(d6.setup, { sub: f6.authB }, (c) => c.query("select * from public.send_message($1, $2, '続きの架空の投稿')", [f6.roomA, randomUUID()]).then((r) => r.rows[0]));
     assert.equal(Number(n.seq), 4, "新しい投稿が seq の重複なく続く");
   } finally { rmSync(dir, { recursive: true, force: true }); await d6.drop(); }
+});
+
+test("Codex 4回目の指摘: 更新前のアプリを動かしたまま流し、その途中で通常の投稿・既読がコミットされても、正常な追加マイグレーションは巻き戻らず、処理全体の比較も誤検知しない。壊すマイグレーションは同じ状況でも巻き戻る", async () => {
+  const d7 = await createTestDb({ migrateThrough: null });
+  const dir = mkdtempSync(path.join(tmpdir(), "minna-mig-"));
+  const gate = new pg.Client({ connectionString: d7.url });
+  const app = new pg.Client({ connectionString: d7.url });
+  const GATE = 424242;
+  const waitForMigrationAtGate = async () => {
+    for (let i = 0; i < 200; i++) {
+      if ((await app.query("select count(*)::int n from pg_locks where locktype = 'advisory' and objid = $1 and not granted", [GATE])).rows[0].n > 0) return;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    throw new Error("マイグレーションが待ちに入らない");
+  };
+  const post = (sub, body) => asUser(app, { sub }, (c) => c.query("select * from public.send_message($1, $2, $3)", [f7.roomA, randomUUID(), body]).then((r) => r.rows[0]));
+  let f7;
+  try {
+    await gate.connect(); await app.connect();
+    await applyPending(d7.setup, listLocalMigrations());
+    f7 = await seedFixture(d7);
+    await post(f7.authA, "更新前の架空の投稿1");
+    await post(f7.authB, "更新前の架空の投稿2");
+    const before = await snapshot(d7.setup);
+
+    // 1) 正常な追加マイグレーション。途中（指紋の1回目の後）で止め、その間にアプリが投稿・既読をコミットする
+    await gate.query("select pg_advisory_lock($1)", [GATE]);
+    writeFileSync(path.join(dir, "29990101000040_add_table.sql"), `create table public.room_notes (id bigint primary key);\nselect pg_advisory_xact_lock_shared(${GATE});\n`);
+    const run = applyPending(d7.setup, listLocalMigrations(dir));
+    await waitForMigrationAtGate();
+    const during = await post(f7.authB, "更新中の架空の投稿");
+    await asUser(app, { sub: f7.authA }, (c) => c.query("select public.mark_read($1, $2)", [f7.roomA, during.seq]));
+    await gate.query("select pg_advisory_unlock($1)", [GATE]);
+    assert.deepEqual(await run, ["29990101000040"], "通常の投稿を「既存の履歴の変更」と誤認して巻き戻さない");
+    assert.equal(Number(during.seq), 3);
+    assert.ok((await d7.setup.query("select to_regclass('public.room_notes') is not null as e")).rows[0].e, "追加はコミットされている");
+    assert.equal(sameHistory(before, await snapshot(d7.setup)), false, "表全体の指紋では変わって見える（だから処理全体は開始時にあった行だけで比べる）");
+    const k = await historyKept(d7.setup, before);
+    assert.deepEqual([k.ok, k.problems, k.newMessages], [true, [], 1], "処理全体の比較: 開始時にあった投稿・参加者は同じで、更新中の投稿は新しい投稿として数える");
+    rmSync(path.join(dir, "29990101000040_add_table.sql"));
+
+    // 2) 同じ状況でも、既存の投稿を消すマイグレーション（検査を外した場合）は巻き戻る
+    const s1 = await snapshot(d7.setup);
+    await gate.query("select pg_advisory_lock($1)", [GATE]);
+    writeFileSync(path.join(dir, "29990101000041_sneaky.sql"), `create function public.sneaky_concurrent() returns void language plpgsql as $$ begin set local session_replication_role = replica; delete from public.messages where seq = 1; end $$;\nselect pg_advisory_xact_lock_shared(${GATE});\nselect public.sneaky_concurrent();\n`);
+    const bad = applyPending(d7.setup, listLocalMigrations(dir), { lint: false });
+    const badSettled = bad.then(() => null, (e) => e);
+    await waitForMigrationAtGate();
+    await post(f7.authA, "壊すマイグレーションの最中の架空の投稿");
+    await gate.query("select pg_advisory_unlock($1)", [GATE]);
+    const e = await badSettled;
+    assert.ok(e && e.contained === true && /指紋が変わる/.test(e.message), `巻き戻る: ${e?.message}`);
+    const k2 = await historyKept(d7.setup, s1);
+    assert.deepEqual([k2.ok, k2.newMessages], [true, 1], "消されかけた投稿は残り、最中の投稿も残る");
+
+    // 3) 処理全体の比較は、開始時にあった投稿の書き換え・採番カウンタの巻き戻しを見逃さない
+    const s2 = await snapshot(d7.setup);
+    await d7.setup.query("begin; set local session_replication_role = replica; update public.messages set body = '書き換え' where seq = 2 and room_id = '" + f7.roomA + "'; commit;");
+    assert.deepEqual((await historyKept(d7.setup, s2)).problems, ["開始時にあった投稿が変わった・消えた"]);
+    const s3 = await snapshot(d7.setup);
+    await d7.setup.query("update public.rooms set last_seq = 1 where id = $1", [f7.roomA]);
+    assert.match((await historyKept(d7.setup, s3)).problems.join(" "), /採番カウンタが消えた・減った/);
+    assert.deepEqual((await historyKept(d7.setup, null)).ok, true, "何も無かったDB");
+  } finally {
+    await gate.end().catch(() => {}); await app.end().catch(() => {});
+    rmSync(dir, { recursive: true, force: true }); await d7.drop();
+  }
+});
+
+test("同じDBへ2つの更新を同時に流しても、1本は1回だけ適用され、もう片方は待ってから「適用済み」として何もしない", async () => {
+  const d8 = await createTestDb({ migrateThrough: null });
+  const second = new pg.Client({ connectionString: d8.url });
+  try {
+    await second.connect();
+    const all = listLocalMigrations();
+    const [a, b] = await Promise.all([applyPending(d8.setup, all), applyPending(second, all)]);
+    assert.deepEqual([...a, ...b].sort(), all.map((m) => m.version), "どの版も1回だけ");
+    assert.equal((await readApplied(d8.setup)).length, all.length);
+    const held = (await d8.setup.query("select count(*)::int n from pg_locks where locktype = 'advisory'")).rows[0].n;
+    assert.equal(held, 0, "終わったらロックは残らない");
+  } finally { await second.end().catch(() => {}); await d8.drop(); }
 });

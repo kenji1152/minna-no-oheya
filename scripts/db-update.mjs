@@ -7,7 +7,7 @@
 // TLS: Supabaseの証明書（ダッシュボードの Database Settings → SSL Configuration で入手）を PGSSLROOTCERT=<ファイル> で渡すと検証する。
 import { readFileSync } from "node:fs";
 import pg from "pg";
-import { applyPending, baseline, listLocalMigrations, plan, readApplied, rejectUnsupported, sameHistory, snapshot, targetName } from "./migrate-lib.mjs";
+import { applyPending, baseline, listLocalMigrations, plan, historyKept, readApplied, rejectUnsupported, snapshot, targetName } from "./migrate-lib.mjs";
 
 const [cmd, ...rest] = process.argv.slice(2);
 const opt = {};
@@ -56,10 +56,10 @@ try {
           try {
             await applyPending(client, p.pending, { log });
           } finally {
-            const after = await snapshot(client);
-            const ok = sameHistory(before, after);
-            log(`history after messages=${after?.messages ?? "-"} participants=${after?.participants ?? "-"} digest=${after ? after.messagesDigest.slice(0, 12) : "-"} unchanged=${ok}`);
-            if (!ok) { process.exitCode = 1; log("PROBLEM 既存の投稿・投稿者・順番の指紋が変わりました。アプリを切り替えず、docs/cloud-verification.md §5 に従って止めてください。"); }
+            // 開始時にあった行だけを比べる（更新中の通常の投稿は「変わった」に数えない）
+            const k = await historyKept(client, before);
+            log(`history after existing=${before?.messages ?? "-"} participants=${before?.participants ?? "-"} new_messages_during_update=${k.newMessages} unchanged=${k.ok}`);
+            if (!k.ok) { process.exitCode = 1; log(`PROBLEM 開始時にあった記録が変わりました（${k.problems.join(" / ")}）。アプリを切り替えず、docs/cloud-verification.md §5 に従って止めてください。`); }
           }
         }
       }
