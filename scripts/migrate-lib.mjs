@@ -86,7 +86,8 @@ const DESTRUCTIVE = [
   [/\balter\s+table\b[^;]*\bdrop\s+(column\b|(?!constraint\b)(?!default\b)(?!not\b)[a-z_"])/, "ALTER TABLE … DROP COLUMN（列の削除）"],
   [/\balter\s+table\b[^;]*\brename\b/, "RENAME（既存の名前の変更。古いアプリが動かなくなる）"],
   [/\balter\s+table\b[^;]*\balter\s+(column\s+)?[a-z_"]+\s+(set\s+data\s+)?type\b/, "列の型の変更（既存データを書き換える）"],
-  [/\bupdate\s+public\.(messages|participants|rooms|room_members)\b/, "既存の投稿・参加者・部屋の書き換え"],
+  // スキーマ省略（search_path で public を指す）・引用符つき・ONLY も含めて拾う（Codex 3回目の指摘: update rooms set last_seq = 0 がすり抜けた）
+  [/\bupdate\s+(only\s+)?("?public"?\s*\.\s*)?"?(messages|participants|rooms|room_members|invitations|access_audit|room_read_state|image_purge_queue)"?(\s|$|\*)/, "既存の投稿・参加者・部屋・招待などの書き換え"],
   [/\breset\b|\bdb\s+reset\b/, "RESET"],
   [/\bvacuum\s+full\b|\bcluster\b/, "表の作り直し（長時間のロック）"],
 ];
@@ -186,7 +187,7 @@ export function plan(local, applied, { through } = {}) {
  * messages が無いDB（何も流していない）では null。
  */
 const PROTECTED_TABLES = [
-  ["rooms", "concat_ws('|', t.id, t.name)"],
+  ["rooms", "concat_ws('|', t.id, t.name, t.last_seq)"], // last_seq は次の seq の採番に使う（巻き戻ると新しい投稿が seq の重複で送れなくなる）
   ["room_members", "concat_ws('|', t.room_id, t.participant_id, t.state)"],
   ["invitations", "concat_ws('|', t.id, t.room_id, t.participant_id, t.state)"],
   ["access_audit", "t.id::text"],

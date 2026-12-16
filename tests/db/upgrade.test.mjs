@@ -175,6 +175,7 @@ test("Codex 2回目の指摘: 投稿以外の既存の記録（招待・メン�
       invitations: "update public.invitations set state = 'revoked'",
       room_members: "update public.room_members set state = 'left' where state = 'active'",
       rooms: "update public.rooms set name = name || '!'",
+      rooms_last_seq: "update rooms set last_seq = last_seq + 5", // Codex 3回目の指摘: 採番カウンタの変更（この部屋は投稿0件なので増やして確かめる）
       access_audit: "delete from public.access_audit",
     };
     let n = 0;
@@ -182,7 +183,7 @@ test("Codex 2回目の指摘: 投稿以外の既存の記録（招待・メン�
       const v = `2999010100001${n++}`;
       writeFileSync(path.join(dir, `${v}_sneaky.sql`), `create function public.sneaky_${n}() returns void language plpgsql as $$ begin set local session_replication_role = replica; ${body}; end $$;\nselect public.sneaky_${n}();\n`);
       const mine = listLocalMigrations(dir);
-      assert.deepEqual(lintAdditive(mine[0].sql), [], `${table}: 検査では見えない経路`);
+      assert.deepEqual(lintAdditive(mine[0].sql), [], `${table}: 検査では見えない経路（関数本体の中）`);
       await assert.rejects(applyPending(d5.setup, mine), (e) => e.contained === true && /指紋が変わる/.test(e.message), table);
       rmSync(path.join(dir, `${v}_sneaky.sql`));
     }
@@ -191,4 +192,26 @@ test("Codex 2回目の指摘: 投稿以外の既存の記録（招待・メン�
     writeFileSync(path.join(dir, "29990101000020_add_column.sql"), "alter table public.invitations add column note text;\nalter table public.rooms add column theme text default 'default';\n");
     assert.deepEqual(await applyPending(d5.setup, listLocalMigrations(dir)), ["29990101000020"]);
   } finally { rmSync(dir, { recursive: true, force: true }); await d5.drop(); }
+});
+
+test("Codex 3回目の指摘: 採番カウンタ（rooms.last_seq）を巻き戻すマイグレーションは、計画で止まり、検査を外してもコミット前に巻き戻る。新しい投稿は続く", async () => {
+  const d6 = await createTestDb({ migrateThrough: null });
+  const dir = mkdtempSync(path.join(tmpdir(), "minna-mig-"));
+  try {
+    await applyPending(d6.setup, listLocalMigrations());
+    const f6 = await seedFixture(d6);
+    for (let i = 0; i < 3; i++) await asUser(d6.setup, { sub: f6.authA }, (c) => c.query("select public.send_message($1, $2, $3)", [f6.roomA, randomUUID(), `採番テストの架空の投稿${i}`]));
+    const s0 = await snapshot(d6.setup);
+    assert.ok(s0.tables.rooms, "部屋の指紋がある");
+    writeFileSync(path.join(dir, "29990101000030_reset_seq.sql"), "update rooms set last_seq = 0;\n");
+    const mine = listLocalMigrations(dir);
+    assert.match(plan(mine, []).problems.join(" "), /書き換え/, "計画の段階で止まる（指摘の例そのもの）");
+    await assert.rejects(applyPending(d6.setup, mine), /1本も流していません/);
+    await assert.rejects(applyPending(d6.setup, mine, { lint: false }), (e) => e.contained === true && /指紋が変わる/.test(e.message), "検査を外しても、コミット前に巻き戻る");
+    assert.ok(sameHistory(s0, await snapshot(d6.setup)));
+    const last = Number((await d6.setup.query("select last_seq from public.rooms where id = $1", [f6.roomA])).rows[0].last_seq);
+    assert.equal(last, 3, "採番カウンタは元のまま");
+    const n = await asUser(d6.setup, { sub: f6.authB }, (c) => c.query("select * from public.send_message($1, $2, '続きの架空の投稿')", [f6.roomA, randomUUID()]).then((r) => r.rows[0]));
+    assert.equal(Number(n.seq), 4, "新しい投稿が seq の重複なく続く");
+  } finally { rmSync(dir, { recursive: true, force: true }); await d6.drop(); }
 });

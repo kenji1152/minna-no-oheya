@@ -135,3 +135,21 @@ test("Codex 2回目の指摘: execute は式全体を確かめる（許可した
   const phase2 = listLocalMigrations().find((m) => m.version === "20261216000001");
   assert.deepEqual(lintAdditive(phase2.sql), [], "既存のフェーズ2（DO で権限の付け外し）は通る");
 });
+
+test("Codex 3回目の指摘: スキーマ省略・引用符・ONLY の形でも、既存の部屋・投稿などの書き換えを止める", () => {
+  for (const bad of [
+    "update rooms set last_seq = 0;",                       // 指摘の例（search_path で public.rooms を指す）
+    "UPDATE ONLY rooms SET last_seq = 0;",
+    "update \"public\".\"rooms\" set last_seq = 0;",
+    "update public . rooms set last_seq = 0;",
+    "update \"messages\" set body = '';",
+    "update invitations set state = 'revoked';",
+    "update room_read_state set last_read_seq = 0;",
+    "DO $$ BEGIN UPDATE rooms SET last_seq = 0; END $$;",   // DO の中でも
+  ]) assert.match(lintAdditive(bad).join(" "), /書き換え/, bad);
+  // 別の名前の表（新しく作る表など）や、名前の一部が同じだけの表は止めない
+  for (const ok of [
+    "create table public.room_settings (x int); update public.room_settings set x = 1;",
+    "create table public.rooms_archive (x int); update rooms_archive set x = 1;",
+  ]) assert.deepEqual(lintAdditive(ok), [], ok);
+});
