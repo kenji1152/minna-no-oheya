@@ -16,7 +16,9 @@ import { down, loadKeys, migrate, up } from "./real-stack.mjs";
 const PHASE2_LAST = "20261216000002";
 const log = (s) => console.log(`[rehearsal] ${new Date().toISOString()} ${s}`);
 const steps = [];
-const step = async (name, fn) => { const t0 = Date.now(); try { const r = await fn(); steps.push({ name, ok: true, ms: Date.now() - t0, ...(r ? { note: r } : {}) }); return r; } catch (e) { steps.push({ name, ok: false, ms: Date.now() - t0, error: e.message }); throw e; } };
+// 記録に残すのは件数・seq など。架空アカウントのメール・パスワードは r.accounts に入るが、記録からは除く。
+const safeNote = (r) => (r && typeof r === "object" ? Object.fromEntries(Object.entries(r).filter(([k]) => k !== "accounts")) : r);
+const step = async (name, fn) => { const t0 = Date.now(); try { const r = await fn(); steps.push({ name, ok: true, ms: Date.now() - t0, ...(r ? { note: safeNote(r) } : {}) }); return r; } catch (e) { steps.push({ name, ok: false, ms: Date.now() - t0, error: e.message }); throw e; } };
 
 async function rows(dbUrl) {
   const c = new pg.Client({ connectionString: dbUrl }); await c.connect();
