@@ -45,3 +45,8 @@ export function pickQuoteSource<T extends { deleted_at?: string | null }>(loaded
   if (cached?.deleted_at) return cached;
   return loaded ?? cached;
 }
+
+/** 取消の通知で取り直す引用元のID。控えに入っているものだけでなく、いま初回の取得中のものも含める（取得中に取り消されても、取消前の応答を残さないため）。 */
+export function idsToRefresh(cached: Iterable<string>, inflight: Iterable<string>): string[] {
+  return [...new Set([...cached, ...inflight])];
+}

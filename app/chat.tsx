@@ -7,7 +7,7 @@ import { dayKeyJst, formatDayJst, formatTimeJst, MAX_BODY, validateBody } from "
 import { MSG_COLS } from "@/lib/columns";
 import { STAMPS, stampOf } from "@/lib/stamps";
 import { checkImage, classifyImageError, IMAGE_BUCKET, IMAGE_ERROR_TEXT, imagePath, type ImageFetch } from "@/lib/image";
-import { canRetract, mergeQuoteCache, pickQuoteSource, quotePreview, RETRACTED_TEXT } from "@/lib/quote";
+import { canRetract, idsToRefresh, mergeQuoteCache, pickQuoteSource, quotePreview, RETRACTED_TEXT } from "@/lib/quote";
 import { firstUnreadSeq, othersReadSeq, readTarget, showRead } from "@/lib/read-state";
 
 export type Person = { id: string; kind: "human" | "agent"; display_name: string; avatar_key: string; status: string; former?: boolean };
@@ -122,8 +122,9 @@ export function Chat(props: {
 
   // 読み込み範囲の外から取った引用元も、取消されうる。通知・再接続・復帰のたびに取り直して、取消前の本文を残さない。
   const extraIdsRef = useRef<string[]>([]);
+  const inflightRef = useRef<Set<string>>(new Set()); // 初回の取得中の引用元。取得中に取り消されても取り直しの対象にする
   const refreshExtra = useCallback(async () => {
-    const ids = extraIdsRef.current;
+    const ids = idsToRefresh(extraIdsRef.current, inflightRef.current);
     if (ids.length === 0) return;
     const { data, error } = await supabase.from("messages").select(MSG_COLS).eq("room_id", room.id).in("id", ids);
     if (!error && data) setExtra((e) => mergeQuoteCache(e, data as Msg[]));
@@ -334,11 +335,14 @@ export function Chat(props: {
     for (const p of livePending) { const id = p.out.replyToId; if (id && !loadedById.has(id) && !extra[id]) want.add(id); }
     if (want.size === 0) return;
     let off = false;
+    for (const id of want) inflightRef.current.add(id);
+    const done = () => { for (const id of want) inflightRef.current.delete(id); };
     void supabase.from("messages").select(MSG_COLS).eq("room_id", room.id).in("id", [...want]).then(({ data }) => {
+      done();
       if (off || !data) return;
       setExtra((e) => mergeQuoteCache(e, data as Msg[]));
-    });
-    return () => { off = true; };
+    }, done);
+    return () => { off = true; done(); };
   }, [shown, livePending, loadedById, extra, supabase, room.id]);
   extraIdsRef.current = Object.keys(extra);
   const lookup = (id: string): Msg | undefined => pickQuoteSource(loadedById.get(id), extra[id]);

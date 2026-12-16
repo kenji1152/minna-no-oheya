@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { firstUnreadSeq, othersReadSeq, readTarget, showRead } from "../../lib/read-state.ts";
-import { canRetract, mergeQuoteCache, pickQuoteSource, quotePreview, QUOTE_MAX, RETRACTED_TEXT, RETRACT_WINDOW_MS } from "../../lib/quote.ts";
+import { canRetract, idsToRefresh, mergeQuoteCache, pickQuoteSource, quotePreview, QUOTE_MAX, RETRACTED_TEXT, RETRACT_WINDOW_MS } from "../../lib/quote.ts";
 import { STAMPS, STAMP_KEYS, stampOf } from "../../lib/stamps.ts";
 import { RoomController, type Message, type Outgoing } from "../../lib/room-controller.ts";
 import { applyRows, createSyncState, visibleRows } from "../../lib/sync.ts";
@@ -188,4 +188,19 @@ test("引用の控え: 応答が「取消後→取消前」の順に届いても
   assert.equal(pickQuoteSource(live, undefined)?.body, "取消前の本文");
   assert.equal(pickQuoteSource(undefined, live)?.body, "取消前の本文");
   assert.equal(pickQuoteSource(undefined, undefined), undefined);
+});
+
+test("初回取得中の引用元: 取消通知の取り直しの対象に含まれ、取消前の初回応答が遅れて届いても本文が出ない（Codex指摘P2）", () => {
+  type Q = { id: string; body: string; kind: string; deleted_at: string | null };
+  // 控えに無く、いま取得中のID（m9）も、取り直しの対象になる。重複は1つにまとまる
+  assert.deepEqual(idsToRefresh(["m1", "m2"], ["m9", "m2"]).sort(), ["m1", "m2", "m9"]);
+  assert.deepEqual(idsToRefresh([], ["m9"]), ["m9"]);
+  assert.deepEqual(idsToRefresh([], []), []);
+  // 順序: 取り直し（取消済み）が先に届き、取消前に読んだ初回応答があとから届く
+  const gone: Q = { id: "m9", body: "", kind: "text", deleted_at: "2026-12-16T00:00:00Z" };
+  const stale: Q = { id: "m9", body: "取消前の本文", kind: "text", deleted_at: null };
+  let cache = mergeQuoteCache<Q>({}, [gone]);
+  cache = mergeQuoteCache(cache, [stale]);
+  assert.equal(quotePreview(pickQuoteSource(undefined, cache.m9)), RETRACTED_TEXT);
+  assert.ok(!JSON.stringify(cache).includes("取消前の本文"));
 });
