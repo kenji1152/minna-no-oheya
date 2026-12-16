@@ -8,7 +8,7 @@ import { randomUUID } from "node:crypto";
 import { cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { MIGRATIONS_DIR, applyPending, baseline, listLocalMigrations, plan, readApplied, sameHistory, snapshot } from "../../scripts/migrate-lib.mjs";
+import { MIGRATIONS_DIR, applyPending, baseline, lintAdditive, listLocalMigrations, plan, readApplied, sameHistory, snapshot } from "../../scripts/migrate-lib.mjs";
 import { asUser, createTestDb, seedFixture } from "./harness.mjs";
 
 const PHASE2_LAST = "20261216000002"; // フェーズ2の最後の版（author_profiles）
@@ -130,4 +130,34 @@ test("CLI（scripts/db-update.mjs）: 接続先の名前を --confirm で確か�
     assert.match(rest.stdout, /unchanged=true/);
     assert.equal((await readApplied(d3.setup)).length, local.length);
   } finally { await d3.drop(); }
+});
+
+test("Codex指摘1・2の実行時の守り: 検査を通っても、コミット前に履歴の変化・トランザクションの終了を見つけて止める", async () => {
+  const d4 = await createTestDb({ migrateThrough: null });
+  const dir = mkdtempSync(path.join(tmpdir(), "minna-mig-"));
+  try {
+    const all = listLocalMigrations();
+    await applyPending(d4.setup, all);
+    const f4 = await seedFixture(d4);
+    await asUser(d4.setup, { sub: f4.authA }, (c) => c.query("select public.send_message($1, $2, '守りのテストの架空の投稿')", [f4.roomA, randomUUID()]));
+    const s0 = await snapshot(d4.setup);
+    // (a) 検査では見えない経路（同じ本で定義した関数を呼ぶ）で投稿を書き換える → コミット前に指紋の違いで巻き戻す
+    writeFileSync(path.join(dir, "29990101000001_sneaky.sql"), "create table public.sneaky_probe (x int);\ncreate function public.sneaky() returns void language plpgsql as $$ begin set local session_replication_role = replica; update public.messages set body = body || '!'; end $$;\nselect public.sneaky();\n");
+    const sneaky = listLocalMigrations(dir);
+    assert.deepEqual(lintAdditive(sneaky[0].sql), [], "このすり抜けは検査では見えない（だから実行時の守りが要る）");
+    await assert.rejects(applyPending(d4.setup, sneaky), (e) => e.contained === true && /指紋が変わる/.test(e.message));
+    assert.ok(sameHistory(s0, await snapshot(d4.setup)), "投稿は変わっていない");
+    assert.equal((await d4.setup.query("select to_regclass('public.sneaky_probe') t")).rows[0].t, null, "同じ本の他の変更も残らない");
+    assert.ok(!(await readApplied(d4.setup)).some((a) => a.version === "29990101000001"));
+    // (b) BEGIN/COMMIT 入り: 計画でも applyPending でも、1本も流さずに止める
+    rmSync(path.join(dir, "29990101000001_sneaky.sql"));
+    writeFileSync(path.join(dir, "29990101000002_txn.sql"), "BEGIN; CREATE TABLE public.rollback_probe(x int); COMMIT; SELECT 1/0;\n");
+    const txn = listLocalMigrations(dir);
+    assert.match(plan(txn, []).problems.join(" "), /トランザクション制御/);
+    await assert.rejects(applyPending(d4.setup, txn), /1本も流していません/);
+    assert.equal((await d4.setup.query("select to_regclass('public.rollback_probe') t")).rows[0].t, null, "検査で止まり、表は作られない");
+    // (c) 検査を外して無理に流した場合も、「巻き戻った」と偽らない（途中で終わったことを報告する）
+    await assert.rejects(applyPending(d4.setup, txn, { lint: false }), (e) => e.contained === false && /巻き戻っていない可能性/.test(e.message));
+    assert.ok(!(await readApplied(d4.setup)).some((a) => a.version === "29990101000002"), "記録はしない");
+  } finally { rmSync(dir, { recursive: true, force: true }); await d4.drop(); }
 });

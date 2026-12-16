@@ -8,13 +8,16 @@ import { createClient } from "@supabase/supabase-js";
 import { createAdmin } from "../../scripts/admin-lib.mjs";
 import { loadKeys } from "../../scripts/real-stack.mjs";
 
-export function target() {
-  if (process.env.CLOUD_SUPABASE_URL) {
-    const t = { kind: "hosted", url: process.env.CLOUD_SUPABASE_URL, anonKey: process.env.CLOUD_SUPABASE_ANON_KEY, serviceKey: process.env.CLOUD_SUPABASE_SERVICE_ROLE_KEY, cloudRef: process.env.CLOUD_VERIFY_PROJECT_REF };
+export function target(env = process.env) {
+  if (env.CLOUD_SUPABASE_URL && env.REAL_STACK === "1") {
+    throw new Error("CLOUD_SUPABASE_URL（実クラウド）と REAL_STACK=1（隔離ローカル）が両方指定されています。どちらに接続するか曖昧なので実行しません。");
+  }
+  if (env.CLOUD_SUPABASE_URL) {
+    const t = { kind: "hosted", url: env.CLOUD_SUPABASE_URL, anonKey: env.CLOUD_SUPABASE_ANON_KEY, serviceKey: env.CLOUD_SUPABASE_SERVICE_ROLE_KEY, cloudRef: env.CLOUD_VERIFY_PROJECT_REF };
     for (const k of ["anonKey", "serviceKey", "cloudRef"]) if (!t[k]) throw new Error(`ホスト版の検証には ${k} に当たる環境変数が必要です（docs/cloud-verification.md §6）`);
     return t;
   }
-  if (process.env.REAL_STACK === "1") { const k = loadKeys(); return { kind: "local-real-stack", url: k.url, anonKey: k.anonKey, serviceKey: k.serviceKey }; }
+  if (env.REAL_STACK === "1") { const k = loadKeys(); return { kind: "local-real-stack", url: k.url, anonKey: k.anonKey, serviceKey: k.serviceKey }; }
   return null;
 }
 

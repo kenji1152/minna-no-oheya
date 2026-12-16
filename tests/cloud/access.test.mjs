@@ -10,6 +10,7 @@ import { makeRoom } from "../../scripts/cloud-seed.mjs";
 import { makePng } from "../fixtures/fake-image.mjs";
 import { closeAll, sleep, subscribePrivate, waitUntil } from "../real/helpers.mjs";
 import { SKIP, T, adminClient, anonClient, check, signedIn, writeResults } from "./target.mjs";
+import { assertDeliveredOnlyToActive } from "./delivery.mjs";
 
 const BUCKET = "room-images";
 const opts = { skip: SKIP };
@@ -160,19 +161,28 @@ for (const [key, state, label] of [["d", "revoked", "無効化済み"], ["e", "l
     const sub = await subscribePrivate(p.client, `member:${p.participantId}`, { accessToken: p.session.access_token });
     assert.equal(sub.status, "SUBSCRIBED", "無効化前は購読できる");
     assert.ok(!(await p.client.storage.from(BUCKET).download(path)).error, "無効化前は写真を取れる");
-    const r = await deactivateMember(admin, p.participantId, { state });
-    const mark = sub.rec.length;
-    assert.ok((await p.client.storage.from(BUCKET).download(path)).error, "取得できない");
-    await assertNoSignedUrl(p.client, path, label);
-    assert.equal(((await p.client.from("messages").select("id").eq("room_id", room.id)).data ?? []).length, 0, "履歴を読めない");
-    assert.ok((await rpc(p, "send_message", { p_room_id: room.id, p_client_message_id: randomUUID(), p_body: "送れないはず" })).error, "送信できない");
-    for (let i = 0; i < 3; i++) await rpc(people.b, "send_message", { p_room_id: room.id, p_client_message_id: randomUUID(), p_body: `無効化後の架空の投稿${i}` });
-    await sleep(4000);
-    assert.equal(sub.rec.length, mark, "既存の購読に通知が届かない");
+    // 同じ投稿が有効メンバーに届くことの見張り役（b の別のログイン。b の既存の購読とは別の接続）
+    const watcher = await signedIn(people.b.email, people.b.password);
+    let timing;
+    try {
+      const control = await subscribePrivate(watcher.client, `member:${people.b.participantId}`, { accessToken: watcher.session.access_token });
+      assert.equal(control.status, "SUBSCRIBED", "有効メンバーの見張りの購読");
+      const r = await deactivateMember(admin, p.participantId, { state });
+      assert.ok((await p.client.storage.from(BUCKET).download(path)).error, "取得できない");
+      await assertNoSignedUrl(p.client, path, label);
+      assert.equal(((await p.client.from("messages").select("id").eq("room_id", room.id)).data ?? []).length, 0, "履歴を読めない");
+      assert.ok((await rpc(p, "send_message", { p_room_id: room.id, p_client_message_id: randomUUID(), p_body: "送れないはず" })).error, "送信できない");
+      // 送信の成功と、有効メンバーへの到達を確かめてから、既存の購読に届かないことを判定する（Codex指摘4）
+      const seqs = await assertDeliveredOnlyToActive({
+        send: (i) => rpc(people.a, "send_message", { p_room_id: room.id, p_client_message_id: randomUUID(), p_body: `無効化後の架空の投稿${i}` }),
+        control, target: sub, count: 3, waitUntil, sleep, quietMs: 4000,
+      });
+      timing = { db_ms: r.t1 - r.t0, auth_ms: r.t2 - r.t1, checked_seqs: seqs };
+    } finally { await watcher.client.removeAllChannels().catch(() => {}); watcher.client.realtime.disconnect(); }
     const fresh = anonClient();
     const re = await subscribePrivate(fresh, `member:${p.participantId}`, { accessToken: p.session.access_token, timeoutMs: 10000 });
     assert.notEqual(re.status, "SUBSCRIBED", `新しい購読は拒否（${re.status}）`);
     assert.ok((await anonClient().auth.signInWithPassword({ email: p.email, password: p.password })).error, "再ログインできない");
-    return { db_ms: r.t1 - r.t0, auth_ms: r.t2 - r.t1 };
+    return timing;
   }));
 }

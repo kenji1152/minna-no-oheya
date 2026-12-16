@@ -83,3 +83,37 @@ test("管理用の鍵: クラウドは CLOUD_VERIFY_PROJECT_REF で明示した1
   assert.throws(() => isAllowedAdminUrl(`https://${ref}.supabase.co`, "short"), /形が違います/);
   assert.doesNotThrow(() => createAdmin({ url: `https://${ref}.supabase.co`, serviceKey: "k", cloudRef: ref }));
 });
+
+test("Codex指摘1: 即時実行される DO ブロックの中の削除・動的SQL・解析できない形は、流す前に止める", () => {
+  for (const bad of [
+    "DO $$ BEGIN TRUNCATE public.messages; END $$;",
+    "do $x$ begin delete from public.messages; end $x$;",
+    "do language plpgsql $$ begin drop table public.messages; end $$;",
+    "DO $$ BEGIN EXECUTE 'truncate public.messages'; END $$;",                       // 文字列の中の削除も見る
+    "DO $$ BEGIN EXECUTE 'trun' || 'cate public.messages'; END $$;",                  // 組み立てた動的SQL
+    "DO $$ DECLARE q text := 'truncate public.messages'; BEGIN EXECUTE q; END $$;",   // 変数の動的SQL
+    "DO $$ BEGIN EXECUTE format('%s', 'x'); END $$;",                                 // 先頭が許可語でない
+    "DO $$ BEGIN EXECUTE $q$ select 1 $q$; END $$;",                                  // 入れ子のドル引用
+    "DO $$ BEGIN PERFORM 1; END",                                                      // 閉じていないドル引用
+    "DO $$ BEGIN -- コメントで隠す\n TRUNCATE public.messages; END $$;",
+  ]) assert.ok(lintAdditive(bad).length > 0, bad);
+  // 既存のフェーズ2の形（権限の付け外しだけの動的SQL）は通る
+  assert.deepEqual(lintAdditive("do $$ declare f text; begin foreach f in array array['public.f()'] loop execute format('revoke all on function %s from public', f); execute format('grant execute on function %s to service_role', f); end loop; end $$;"), []);
+  // 関数定義の本体（その場では実行されない）は今までどおり見ない
+  assert.deepEqual(lintAdditive("create function public.g() returns void language plpgsql as $$ begin delete from public.image_purge_queue; end $$;"), []);
+  // 文字列の中の -- でコメント除去をずらしても、後ろの文は見える
+  assert.ok(lintAdditive("comment on table public.messages is 'a--b'; truncate public.messages;").length > 0);
+});
+
+test("Codex指摘2: マイグレーションの中のトランザクション制御（BEGIN/COMMIT/ROLLBACK/SAVEPOINT 等）は、流す前に止める", () => {
+  for (const bad of [
+    "BEGIN; CREATE TABLE public.rollback_probe(x int); COMMIT; SELECT 1/0;",
+    "create table public.a (x int); commit;",
+    "rollback;",
+    "start transaction; create table public.a (x int);",
+    "savepoint s1; create table public.a (x int); release s1;",
+    "create table public.a (x int); end;",
+  ]) assert.match(lintAdditive(bad).join(" "), /トランザクション制御/, bad);
+  // 関数本体の begin/end や、文字列・コメントの中の語は止めない
+  assert.deepEqual(lintAdditive("create function public.f() returns void language plpgsql as $$ begin perform 1; end $$; -- commit\ncomment on table public.messages is 'commit';"), []);
+});

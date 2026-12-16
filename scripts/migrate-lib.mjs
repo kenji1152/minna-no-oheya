@@ -26,12 +26,55 @@ export function listLocalMigrations(dir = MIGRATIONS_DIR) {
   });
 }
 
-/** コメントと $$…$$（関数の本体。定義するだけで、その場では実行されない）を取り除いた、実行される文だけの文字列。 */
-export function executableText(sql) {
-  let s = sql.replace(/\$([A-Za-z_]*)\$[\s\S]*?\$\1\$/g, " ");
-  s = s.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/--[^\n]*/g, " ");
-  s = s.replace(/'(?:[^']|'')*'/g, "''"); // 文字列の中身は見ない
-  return s.replace(/\s+/g, " ").toLowerCase();
+/**
+ * SQL を、文字列・コメント・ドル引用を区別しながら読む（正規表現で一括置換すると、文字列の中の -- などで検査をすり抜けうるため）。
+ * 返すもの:
+ *  - top: トップレベルの文だけ（コメントは除去、文字列は ''、ドル引用の本体は $body$ に置き換え）
+ *  - doBodies: 即時実行される DO ブロックの本体（関数定義の本体と違い、適用時にその場で実行される）
+ */
+export function analyzeSql(sql) {
+  let top = "", i = 0;
+  const doBodies = [];
+  const n = sql.length;
+  while (i < n) {
+    const c = sql[i], d = sql[i + 1];
+    if (c === "-" && d === "-") { while (i < n && sql[i] !== "\n") i++; top += " "; continue; }
+    if (c === "/" && d === "*") { let depth = 0; do { if (sql[i] === "/" && sql[i + 1] === "*") { depth++; i += 2; } else if (sql[i] === "*" && sql[i + 1] === "/") { depth--; i += 2; } else i++; } while (i < n && depth > 0); top += " "; continue; }
+    if (c === "'" ) { i++; while (i < n) { if (sql[i] === "'" && sql[i + 1] === "'") i += 2; else if (sql[i] === "'") { i++; break; } else i++; } top += "''"; continue; }
+    if (c === "$") {
+      const m = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/.exec(sql.slice(i));
+      if (m) {
+        const tag = m[0];
+        const close = sql.indexOf(tag, i + tag.length);
+        if (close < 0) throw new Error(`閉じていないドル引用（${tag}）があります。解析できないため拒否します。`);
+        const body = sql.slice(i + tag.length, close);
+        const stmt = top.slice(top.lastIndexOf(";") + 1).replace(/\s+/g, " ").trim().toLowerCase();
+        if (/^do(\s+language\s+[a-z_]+)?$/.test(stmt)) doBodies.push(body);
+        top += " $body$ ";
+        i = close + tag.length;
+        continue;
+      }
+    }
+    top += c; i++;
+  }
+  return { top: top.replace(/\s+/g, " ").toLowerCase(), doBodies };
+}
+
+/** トップレベルの、実行される文だけの文字列（コメントなし・文字列は ''・関数本体やDOの本体は $body$）。 */
+export const executableText = (sql) => analyzeSql(sql).top;
+
+/** DO の本体（PL/pgSQL）から、コメントだけを除く。文字列の中身は残す（execute 'truncate …' を見逃さないため）。 */
+function doBodyText(body) {
+  let out = "", i = 0;
+  const n = body.length;
+  while (i < n) {
+    const c = body[i], d = body[i + 1];
+    if (c === "-" && d === "-") { while (i < n && body[i] !== "\n") i++; out += " "; continue; }
+    if (c === "/" && d === "*") { const e = body.indexOf("*/", i + 2); i = e < 0 ? n : e + 2; out += " "; continue; }
+    if (c === "'") { let j = i + 1; while (j < n) { if (body[j] === "'" && body[j + 1] === "'") j += 2; else if (body[j] === "'") { j++; break; } else j++; } out += body.slice(i, j); i = j; continue; }
+    out += c; i++;
+  }
+  return out.replace(/\s+/g, " ").toLowerCase();
 }
 
 // 「追加だけ」の検査。データや表を消す文は、流す前に止める。
@@ -47,9 +90,26 @@ const DESTRUCTIVE = [
   [/\breset\b|\bdb\s+reset\b/, "RESET"],
   [/\bvacuum\s+full\b|\bcluster\b/, "表の作り直し（長時間のロック）"],
 ];
+// トランザクションの境界はスクリプトが持つ。マイグレーションの中で始めたり終えたりさせない。
+const TX_CONTROL = /^(begin|commit|rollback|end|abort|start\s+transaction|savepoint|release|prepare\s+transaction|commit\s+prepared|rollback\s+prepared)\b/;
+// DO の中の動的SQL（execute）は、中身を事前に読める形だけ許す: リテラル（または format の第1引数のリテラル）で、権限の付け外し・コメントだけ。
+const DO_EXECUTE_OK = /^(grant|revoke|comment)\b/;
+
 export function lintAdditive(sql) {
-  const t = executableText(sql);
-  return DESTRUCTIVE.filter(([re]) => re.test(t)).map(([, why]) => why);
+  let a;
+  try { a = analyzeSql(sql); } catch (e) { return [e.message]; }
+  const out = DESTRUCTIVE.filter(([re]) => re.test(a.top)).map(([, why]) => why);
+  const stmts = a.top.split(";").map((x) => x.trim()).filter(Boolean);
+  if (stmts.some((x) => TX_CONTROL.test(x))) out.push("トランザクション制御（BEGIN/COMMIT/ROLLBACK/SAVEPOINT 等。境界は db-update が持つ）");
+  for (const body of a.doBodies) {
+    const t = doBodyText(body);
+    for (const [re, why] of DESTRUCTIVE) if (re.test(t)) out.push(`DO ブロックの中: ${why}`);
+    if (/\$[a-z_]*\$/.test(t)) out.push("DO ブロックの中のドル引用（中身を事前に検査できない）");
+    const execs = t.replace(/'(?:[^']|'')*'/g, "''").match(/\bexecute\b/g)?.length ?? 0; // 文字列の外の execute だけ数える
+    const lits = [...t.matchAll(/\bexecute\s+(?:format\s*\(\s*)?'((?:[^']|'')*)'/g)].map((m) => m[1].trim());
+    if (execs !== lits.length || lits.some((l) => !DO_EXECUTE_OK.test(l))) out.push("DO ブロックの中の動的SQL（execute）。中身を事前に検査できる grant/revoke/comment のリテラルだけ許す");
+  }
+  return [...new Set(out)];
 }
 
 // 既に手で流してあり、記録が無いDB（例: real-stack の psql で作ったフェーズ2相当のDB）を、記録だけ合わせるための目印。
@@ -129,29 +189,49 @@ export function sameHistory(before, after) {
     && before.participants === after.participants && before.participantsDigest === after.participantsDigest;
 }
 
-/** 1本ずつ1トランザクションで流す。失敗した1本は丸ごと巻き戻り、そこで止める。 */
-export async function applyPending(client, pending, { log = () => {}, lockTimeout = "10s", statementTimeout = "5min" } = {}) {
+/**
+ * 1本ずつ1トランザクションで流す。失敗した1本は丸ごと巻き戻り、そこで止める。
+ * 二重の守り:
+ *  - 流す前: lintAdditive（追加だけ・トランザクション制御なし）を、計画（plan）とは別にここでも必ず確かめる
+ *  - 流した後・コミットの前: 自分のトランザクションの中にまだいること（目印）と、既存の投稿・投稿者の指紋が同じことを確かめ、違えば巻き戻す
+ */
+export async function applyPending(client, pending, { log = () => {}, lockTimeout = "10s", statementTimeout = "5min", lint = true } = {}) {
+  if (lint) {
+    const bad = pending.map((m) => ({ file: m.file, v: lintAdditive(m.sql) })).filter((x) => x.v.length);
+    if (bad.length) throw Object.assign(new Error(`追加だけではない文があるため、1本も流していません: ${bad.map((b) => `${b.file}: ${b.v.join(" / ")}`).join("; ")}`), { done: [] });
+  }
   await client.query(TRACK_DDL);
   const done = [];
+  const inOurTx = async () => {
+    try { return (await client.query("select current_setting('minna.migrating', true) as v")).rows[0].v === "on"; }
+    catch (e) { return e.code === "25P02"; } // 失敗した自分のトランザクションの中（まだ巻き戻せる）
+  };
   for (const m of pending) {
     const t0 = Date.now();
     await client.query("begin");
     try {
+      await client.query("select set_config('minna.migrating', 'on', true)");
       await client.query(`set local lock_timeout = '${lockTimeout}'`);
       await client.query(`set local statement_timeout = '${statementTimeout}'`);
       // 同時に2人が流さないように（同じDBへの二重実行は、片方が待ってから「適用済み」を見て何もしない）
       await client.query("select pg_advisory_xact_lock(hashtext('minna-no-oheya:migrate'))");
       const already = (await client.query("select 1 from supabase_migrations.schema_migrations where version = $1", [m.version])).rowCount;
       if (already) { await client.query("rollback"); log(`skip ${m.file}（他の実行が先に適用済み）`); continue; }
+      const s0 = await snapshot(client);
       await client.query(m.sql);
+      if (!(await inOurTx())) throw Object.assign(new Error("マイグレーションの中でトランザクションが終わりました"), { escaped: true });
+      if (!sameHistory(s0, await snapshot(client))) throw new Error("既存の投稿・投稿者・順番の指紋が変わるため、コミットせずに巻き戻しました");
       await client.query("insert into supabase_migrations.schema_migrations (version, statements, name) values ($1, $2, $3)", [m.version, [m.sql], m.name]);
       await client.query("commit");
       done.push(m.version);
       log(`applied ${m.file} (${Date.now() - t0}ms)`);
     } catch (e) {
+      const contained = !e.escaped && (await inOurTx());
       await client.query("rollback").catch(() => {});
-      const err = new Error(`${m.file} の適用に失敗しました。この1本は巻き戻り、記録もしていません。後続は流していません: ${e.message}`);
-      err.version = m.version; err.done = done;
+      const err = new Error(contained
+        ? `${m.file} の適用に失敗しました。この1本は巻き戻り、記録もしていません。後続は流していません: ${e.message}`
+        : `${m.file} の適用に失敗しました。マイグレーションの中でトランザクションが終わったため、途中の変更が巻き戻っていない可能性があります（記録はしていません。後続は流していません）。docs/cloud-verification.md §5 で止めてください: ${e.message}`);
+      err.version = m.version; err.done = done; err.contained = contained;
       throw err;
     }
   }

@@ -12,8 +12,12 @@ import pg from "pg";
 import { createAdmin } from "./admin-lib.mjs";
 import { invitePeople, makeRoom, postHistory } from "./cloud-seed.mjs";
 import { down, loadKeys, migrate, up } from "./real-stack.mjs";
+import { localOnlyEnv, presentCloudKeys } from "./cloud-env.mjs";
 
 const PHASE2_LAST = "20261216000002";
+// クラウドの接続設定が残っているシェルでも、子プロセスには渡さない（実クラウドへ接続して local-real-stack と記録するのを防ぐ）
+const leaked = presentCloudKeys();
+if (leaked.length) console.log(`[rehearsal] クラウドの接続設定 ${leaked.length}件（${leaked.join(", ")}）は子プロセスに渡しません`);
 const log = (s) => console.log(`[rehearsal] ${new Date().toISOString()} ${s}`);
 const steps = [];
 // 記録に残すのは件数・seq など。架空アカウントのメール・パスワードは r.accounts に入るが、記録からは除く。
@@ -42,7 +46,7 @@ try {
   });
   const before = await rows(k.dbUrl);
   const cli = (...args) => {
-    const r = spawnSync(process.execPath, ["scripts/db-update.mjs", ...args], { encoding: "utf8", env: { ...process.env, DATABASE_URL: k.dbUrlAsPostgres } });
+    const r = spawnSync(process.execPath, ["scripts/db-update.mjs", ...args], { encoding: "utf8", env: localOnlyEnv(process.env, { DATABASE_URL: k.dbUrlAsPostgres }) });
     process.stdout.write(r.stdout); process.stderr.write(r.stderr);
     if (r.status !== 0) throw new Error(`db-update ${args[0]} が失敗 (exit ${r.status})`);
     return r.stdout;
@@ -63,7 +67,7 @@ try {
   });
   await step("db-update-rerun-noop", () => { const out = cli("apply", "--confirm", "local:postgres"); if (!/未適用はありません/.test(out)) throw new Error("二度目に何か流れた"); });
   const t = await step("tests-cloud-access", () => {
-    const r = spawnSync(process.execPath, ["--test", "--test-concurrency=1", "tests/cloud/*.test.mjs"], { stdio: "inherit", env: { ...process.env, REAL_STACK: "1" } });
+    const r = spawnSync(process.execPath, ["--test", "--test-concurrency=1", "tests/cloud/*.test.mjs"], { stdio: "inherit", env: localOnlyEnv(process.env, { REAL_STACK: "1" }) });
     if (r.status !== 0) throw new Error(`tests/cloud が失敗 (exit ${r.status})`);
   });
   code = 0;
