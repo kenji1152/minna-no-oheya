@@ -111,6 +111,9 @@ export class RoomController<T extends Message> {
       const rows = await this.deps.fetchRange(fromSeq, nextHeld);
       this.state = applyRows(this.state, rows);
       this.changed();
+      // 取得中に、その範囲の投稿が取り消されていても、取消通知の取り直しは「取得前の最小seq」以降しか見ていない。
+      // 取り込んだあと、いまの最小seq（= 取り込んだ範囲の先頭）から取消を取り直して、取消前の本文を残さない。
+      await this.refreshRetracted();
       return this.state.rows.has(fromSeq);
     } catch { return false; }
   }

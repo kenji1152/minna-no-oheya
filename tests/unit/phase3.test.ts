@@ -241,3 +241,22 @@ test("既読の取り込み: 古い取得応答が通知より後に届いても
   // 自分の位置も、後戻りしない
   assert.equal(mergeReads([{ participant_id: me, last_read_seq: 7 }], [{ participant_id: me, last_read_seq: 4 }])[0].last_read_seq, 7);
 });
+
+test("古い履歴の取り込み中に取り消された投稿も、取り込み後に反映する（Codex指摘P2）", async () => {
+  // 最新 2001〜2002 を保持。seq=1〜3 の履歴を取得する間に seq=2 が取り消された（取得した行は取消前、取消の取り直しには取消済みが返る）
+  const gone = row(2, YOU, { body: "", deleted_at: "2026-12-16T00:00:00Z" });
+  const { ctl, calls } = ctlWith({ initial: [row(2001), row(2002)], range: [row(1), row(2, YOU, { body: "取消前の本文" }), row(3)], retracted: [gone] });
+  assert.equal(await ctl.loadFrom(1), true);
+  const seq2 = ctl.snapshot().visible.find((x) => x.seq === 2)!;
+  assert.ok(seq2.deleted_at, "取り込んだ行のうち、取消済みのものは取消のまま");
+  assert.equal(seq2.body, "", "取消前の本文は残らない");
+  assert.ok(!JSON.stringify(ctl.snapshot().visible).includes("取消前の本文"));
+  assert.equal(calls.retracted.at(-1), 1, "取り込んだ範囲の先頭（seq=1）から取消を取り直している");
+  // 取消がなければ、そのまま表示される
+  const { ctl: c2 } = ctlWith({ initial: [row(2001)], range: [row(1), row(2, YOU, { body: "ふつうの本文" })] });
+  await c2.loadFrom(1);
+  assert.equal(c2.snapshot().visible.find((x) => x.seq === 2)!.body, "ふつうの本文");
+  // 取り直しに失敗しても、取り込みは成功のまま（表示は壊れない）
+  const bad = new RoomController<M>({ initial: [row(2001)], newId: () => "x", fetchAfter: async () => [], fetchRange: async () => [row(1)], fetchRetracted: async () => { throw new Error("net"); }, rpcSend: async () => row(1) });
+  assert.equal(await bad.loadFrom(1), true);
+});
