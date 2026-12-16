@@ -21,7 +21,8 @@
     "test:real": "node scripts/real-stack.mjs test",
     "stack:up": "node scripts/real-stack.mjs up && node scripts/real-stack.mjs migrate",
     "stack:down": "node scripts/real-stack.mjs down",
-    "admin": "node scripts/admin.mjs"
+    "admin": "node scripts/admin.mjs",
+    "test:sim": "node --test --test-concurrency=1 \"tests/sim/*.test.mjs\""
   },
   "dependencies": {
     "@supabase/ssr": "0.12.7",

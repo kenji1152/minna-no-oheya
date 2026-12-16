@@ -85,8 +85,32 @@ services:
     volumes:
       - ${REALTIME_RUNTIME_EXS}:/app/releases/2.34.47/runtime.exs:ro
 
+  # 画像の置き場（フェーズ3-6）。ローカルのファイル保存（STORAGE_BACKEND=file）だけを使い、S3などの外部サービスには接続しない。
+  # ファイルは名前付きボリュームに置き、`down -v` で必ず消える。
+  storage:
+    image: supabase/storage-api:v1.14.6
+    depends_on: { db: { condition: service_healthy }, rest: { condition: service_started } }
+    environment:
+      ANON_KEY: ${ANON_KEY}
+      SERVICE_KEY: ${SERVICE_KEY}
+      POSTGREST_URL: http://rest:3000
+      PGRST_JWT_SECRET: ${JWT_SECRET}
+      DATABASE_URL: postgres://supabase_storage_admin:${DB_PASSWORD}@db:5432/postgres
+      FILE_SIZE_LIMIT: "52428800"
+      STORAGE_BACKEND: file
+      FILE_STORAGE_BACKEND_PATH: /var/lib/storage
+      TENANT_ID: stub
+      REGION: stub
+      GLOBAL_S3_BUCKET: stub
+      ENABLE_IMAGE_TRANSFORMATION: "false"
+    volumes:
+      - storage-data:/var/lib/storage
+
   gateway:
     image: nginx:1.27-alpine
-    depends_on: [auth, rest, realtime]
+    depends_on: [auth, rest, realtime, storage]
     ports: ["127.0.0.1:${API_PORT:-54421}:8000"]
     volumes: ["./nginx.conf:/etc/nginx/conf.d/default.conf:ro"]
+
+volumes:
+  storage-data:

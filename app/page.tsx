@@ -1,11 +1,11 @@
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { signOut } from "./login/actions";
-import { Chat, type Person, type Msg } from "./chat";
+import { MSG_COLS } from "@/lib/columns";
+import { Chat, type Person, type Msg, type ReadRow } from "./chat";
 
 export const dynamic = "force-dynamic";
 const INITIAL = 100;
-const MSG_COLS = "id, seq, sender_id, body, created_at, client_message_id";
 
 export default async function Home() {
   const supabase = await createClient();
@@ -29,11 +29,13 @@ export default async function Home() {
     );
   }
 
-  const [{ data: people }, { data: authors }, { data: latest }] = await Promise.all([
+  const [{ data: people }, { data: authors }, { data: latest }, { data: reads }] = await Promise.all([
     supabase.from("participants").select("id, kind, display_name, avatar_key, status").order("display_name"),
     // 無効化・退会した人の過去の投稿にも名前とアイコンを出すため（名前とアイコンだけ。状態などは見えない）
     supabase.from("room_author_profiles").select("id, display_name, avatar_key"),
     supabase.from("messages").select(MSG_COLS).eq("room_id", room.id).order("seq", { ascending: false }).limit(INITIAL),
+    // 既読の位置（自分の「ここから未読」の基準と、相手の「既読」表示の元）。見えるのは今の有効メンバーだけ（RLS）
+    supabase.from("room_read_state").select("participant_id, last_read_seq").eq("room_id", room.id),
   ]);
 
   return (
@@ -42,6 +44,7 @@ export default async function Home() {
       meId={meId as string}
       people={mergeAuthors((people ?? []) as Person[], (authors ?? []) as Pick<Person, "id" | "display_name" | "avatar_key">[])}
       initial={((latest ?? []) as Msg[]).reverse()}
+      initialReads={(reads ?? []) as ReadRow[]}
       signOutAction={signOut}
     />
   );
