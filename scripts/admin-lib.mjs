@@ -1,5 +1,6 @@
 // 管理者専用の操作（招待・有効化・取り消し・無効化・再有効化・片付け）。ブラウザ・アプリ本体からは使わない。
-// service_role 鍵を使うので、実行できるのはローカル（127.0.0.1 / localhost）の検証スタックだけ。
+// service_role 鍵を使うので、実行できるのはローカル（127.0.0.1 / localhost）の検証スタックと、
+// CLOUD_VERIFY_PROJECT_REF で明示したクラウド検証用プロジェクト1つだけ（docs/cloud-verification.md）。
 // 守ること:
 //  - AuthのユーザーIDで結びつける。メールアドレスだけで部屋に入れる経路はない（DB関数が app_metadata.invitation_id を照合）。
 //  - 途中で失敗したら、未許可のまま止まる（アクセスは「有効化」まで開かない）。再実行しても二重登録・権限昇格しない。
@@ -11,8 +12,22 @@ export const LOCAL_URL = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?\/?$/;
 export const FICTIONAL_EMAIL = /^[^@\s]+@([^@\s]+\.)?(example\.(com|org|net)|[^@\s.]+\.(test|invalid|example))$/i;
 const BAN_FOREVER = "876000h"; // 約100年。reactivate で解除する
 
-export function createAdmin({ url, serviceKey }) {
-  if (!LOCAL_URL.test(url ?? "")) throw new Error("SUPABASE_URL はローカル（127.0.0.1 / localhost）だけを許可します。中止。");
+// クラウド検証用プロジェクト（フェーズ4A・docs/cloud-verification.md）。プロジェクトref（20文字）を CLOUD_VERIFY_PROJECT_REF で
+// 明示したときだけ、その1つの https://<ref>.supabase.co を許す。ref を書かなければ、今までどおりローカルだけ。
+export const PROJECT_REF = /^[a-z0-9]{20}$/;
+export function isAllowedAdminUrl(url, cloudRef) {
+  if (LOCAL_URL.test(url ?? "")) return true;
+  if (!cloudRef) return false;
+  if (!PROJECT_REF.test(cloudRef)) throw new Error("CLOUD_VERIFY_PROJECT_REF の形が違います（Supabaseのプロジェクトref・英小文字と数字の20文字）。中止。");
+  return url === `https://${cloudRef}.supabase.co` || url === `https://${cloudRef}.supabase.co/`;
+}
+
+export function createAdmin({ url, serviceKey, cloudRef }) {
+  if (!isAllowedAdminUrl(url, cloudRef)) {
+    throw new Error(cloudRef
+      ? "SUPABASE_URL が CLOUD_VERIFY_PROJECT_REF のプロジェクト（https://<ref>.supabase.co）と一致しません。中止。"
+      : "SUPABASE_URL はローカル（127.0.0.1 / localhost）だけを許可します（クラウド検証用は CLOUD_VERIFY_PROJECT_REF を指定）。中止。");
+  }
   if (!serviceKey) throw new Error("SUPABASE_SERVICE_ROLE_KEY（ローカルの値）が必要です。中止。");
   return createClient(url, serviceKey, { auth: { persistSession: false, autoRefreshToken: false } });
 }

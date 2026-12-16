@@ -1,6 +1,6 @@
 // 隔離ローカル専用: 本物のSupabase部品（Auth/Realtime/PostgREST/Postgres）をDockerで起動・停止する。
 //   node scripts/real-stack.mjs up        起動して待つ（鍵は実行ごとに乱数。.local/real-stack/ に権限600で保存）
-//   node scripts/real-stack.mjs migrate   supabase/migrations を全部流す（up直後に1回）
+//   node scripts/real-stack.mjs migrate [版]  supabase/migrations を（その版まで）流す（up直後に1回。記録は残さない）
 //   node scripts/real-stack.mjs down      停止して、データ（ボリューム）ごと削除
 //   node scripts/real-stack.mjs test      up → migrate → tests/real を実行 → 必ず down
 // 外部のSupabase・メール・課金サービスには一切接続しない。公開ポートは 127.0.0.1 のみ。
@@ -30,7 +30,7 @@ const compose = (args, opts) => run("docker", ["compose", "-p", PROJECT, "--env-
 export function loadKeys() {
   const env = Object.fromEntries(readFileSync(ENV_FILE, "utf8").split("\n").filter(Boolean).map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
   const keys = JSON.parse(readFileSync(KEYS_FILE, "utf8"));
-  return { ...keys, dbPassword: env.DB_PASSWORD, jwtSecret: env.JWT_SECRET, dbUrl: `postgresql://supabase_admin:${env.DB_PASSWORD}@127.0.0.1:${env.DB_PORT}/postgres`, dbPort: Number(env.DB_PORT) };
+  return { ...keys, dbPassword: env.DB_PASSWORD, jwtSecret: env.JWT_SECRET, dbUrl: `postgresql://supabase_admin:${env.DB_PASSWORD}@127.0.0.1:${env.DB_PORT}/postgres`, dbPort: Number(env.DB_PORT), dbUrlAsPostgres: `postgresql://postgres:${env.DB_PASSWORD}@127.0.0.1:${env.DB_PORT}/postgres` };
 }
 
 // Realtimeは待ち受けを IPv6 固定（socket_opts: [:inet6]）にしている。IPv6の無い環境（このCloudのカーネルなど）では
@@ -106,12 +106,14 @@ export async function up() {
   console.log(`起動しました: ${url}（127.0.0.1のみ）`);
 }
 
-export function migrate() {
+/** @param {string} [through] その版（14桁）まで流す。省略時は全部。記録は残さない（フェーズ2までの環境と同じ状態を作るため）。 */
+/** @param {string} [user] 流すロール。既定は supabase_admin。ホスト版と同じ条件で試すときは postgres（superuser ではない）。 */
+export function migrate(through, user = "supabase_admin") {
   const dir = path.join(ROOT, "supabase/migrations");
-  for (const f of readdirSync(dir).filter((x) => x.endsWith(".sql")).sort()) {
-    const r = compose(["exec", "-T", "db", "psql", "-U", "supabase_admin", "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-q", "-1"], { input: readFileSync(path.join(dir, f), "utf8") });
+  for (const f of readdirSync(dir).filter((x) => x.endsWith(".sql") && (!through || x.slice(0, 14) <= through)).sort()) {
+    const r = compose(["exec", "-T", "db", "psql", "-U", user, "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-q", "-1"], { input: readFileSync(path.join(dir, f), "utf8") });
     if (r.status !== 0) throw new Error(`マイグレーション ${f} に失敗:\n${r.stderr}`);
-    console.log(`適用: ${f}`);
+    console.log(`適用: ${f}（${user}）`);
   }
 }
 
@@ -124,7 +126,7 @@ const cmd = process.argv[2];
 if (import.meta.url === `file://${process.argv[1]}`) {
   try {
     if (cmd === "up") await up();
-    else if (cmd === "migrate") migrate();
+    else if (cmd === "migrate") migrate(process.argv[3]);
     else if (cmd === "down") down();
     else if (cmd === "test") {
       let code = 1;

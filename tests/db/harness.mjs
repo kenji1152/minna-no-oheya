@@ -8,7 +8,8 @@ import pg from "pg";
 const ADMIN_URL = process.env.TEST_DATABASE_URL ?? "postgresql://root@localhost/postgres?host=/var/run/postgresql";
 const ROOT = new URL("../../supabase/", import.meta.url);
 
-export async function createTestDb() {
+/** @param {{ migrateThrough?: string | null }} [opts] migrateThrough: その版まで流す（null なら何も流さない。省略時は全部）。 */
+export async function createTestDb({ migrateThrough } = {}) {
   const name = `minna_test_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
   const admin = new pg.Client({ connectionString: ADMIN_URL });
   await admin.connect();
@@ -28,11 +29,13 @@ export async function createTestDb() {
     .replace(/^create role (\w+)(.*);$/gm, (_m, r, rest) =>
       `do $$ begin if not exists (select 1 from pg_roles where rolname='${r}') then create role ${r}${rest}; end if; end $$;`);
   await setup.query(shim);
-  const migrations = readdirSync(new URL("migrations/", ROOT)).filter((f) => f.endsWith(".sql")).sort();
+  const migrations = readdirSync(new URL("migrations/", ROOT)).filter((f) => f.endsWith(".sql")).sort()
+    .filter((f) => migrateThrough === undefined || (migrateThrough !== null && f.slice(0, 14) <= migrateThrough));
   for (const f of migrations) await setup.query(readFileSync(new URL(`migrations/${f}`, ROOT), "utf8"));
 
   return {
     name,
+    url: url.toString(),
     migrations,
     connect,
     async drop() {

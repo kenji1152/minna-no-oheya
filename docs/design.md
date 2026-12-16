@@ -483,3 +483,14 @@ DB（疑似Supabase）: `tests/db/phase3.test.mjs`・`tests/db/images.test.mjs`�
 - **画像の中身の検査**（偽装された画像・巨大な解像度・EXIFの位置情報の除去）は作っていない。種類の判定は先頭のバイトだけ。
 - 未読の件数バッジ・通知（プッシュ）・古い履歴を遡る表示は作っていない。
 - 画像の拡大表示・複数枚・保存は作っていない。
+
+## 14. フェーズ4A: 招待制クラウド検証の土台（作業票 #12）
+
+手順・設定例・停止と戻し方・検証方法は [docs/cloud-verification.md](cloud-verification.md) にまとめた。要点:
+
+- 構成は §2 のとおり（Next.js PWA ＋ 認証付き HTTPS ホスト ＋ ホスト版 Supabase）。検証専用の新しいプロジェクト・鍵・DB を使い、既存の非公開環境・本番・過去の履歴には触れない。ホスト（Vercel Pro か、商用利用を認める無料ホスト）は未決定。
+- **アクセス制御・マイグレーションの中身は変えていない**（新しいマイグレーションは無い）。足したのは道具だけ:
+  - `scripts/db-update.mjs`・`scripts/migrate-lib.mjs`: 追加だけ・順番どおり・リセットなしの DB 更新。記録は Supabase CLI と同じ表。前後で既存の投稿・投稿者・順番の指紋を比べる。
+  - `scripts/admin-lib.mjs`: 管理用の鍵の接続先に、`CLOUD_VERIFY_PROJECT_REF` で明示した1つの検証用プロジェクトを追加で許す（指定が無ければ今までどおりローカルだけ）。
+  - `scripts/cloud-seed.mjs`（架空の部屋・2人・履歴）、`scripts/cloud-preflight.mjs`（設定の確認。何も変えない）、`tests/cloud/`（ホスト版に向けるアクセス制御の検査）、`scripts/cloud-rehearsal.mjs`（同じ手順を隔離ローカルで通す）。
+- 記録は「ローカルで通過」「実クラウドで確認」「未確認」を分ける（cloud-verification.md §1）。

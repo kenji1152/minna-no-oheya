@@ -1,0 +1,133 @@
+// 合格条件3（作業票 #12）: フェーズ2相当の隔離DBにある架空の履歴を残したまま、リセットせず、追加のマイグレーションだけを順に流す。
+// 既存の投稿・投稿者・順番が変わらず、新しい投稿が続くことを、本物のPostgreSQL（疑似Supabase）で確かめる。
+// ここで通るのは「手順とSQLの性質」まで。ホスト版Supabaseでの実行は docs/cloud-verification.md §4 の手順で別に記録する。
+import { test, before, after } from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { MIGRATIONS_DIR, applyPending, baseline, listLocalMigrations, plan, readApplied, sameHistory, snapshot } from "../../scripts/migrate-lib.mjs";
+import { asUser, createTestDb, seedFixture } from "./harness.mjs";
+
+const PHASE2_LAST = "20261216000002"; // フェーズ2の最後の版（author_profiles）
+const local = listLocalMigrations();
+let db, f, history;
+
+const send = (sub, room, body, reply = null) => asUser(db.setup, { sub }, (c) =>
+  c.query("select * from public.send_message($1, $2, $3, $4)", [room, randomUUID(), body, reply]).then((r) => r.rows[0]));
+const rows = async () => (await db.setup.query("select id, room_id, sender_id, seq, created_at, body, reply_to_id from public.messages order by room_id, seq")).rows;
+
+before(async () => {
+  // real-stack（psql で流しただけ・記録なし）と同じ状態の、フェーズ2相当のDB
+  db = await createTestDb({ migrateThrough: PHASE2_LAST });
+  f = await seedFixture(db);
+  // 架空の履歴: 2人の往復・返信・改行・日本語・別の部屋
+  const m1 = await send(f.authA, f.roomA, "架空の投稿1：おはようございます");
+  await send(f.authB, f.roomA, "架空の投稿2：おはよう！\n今日もよろしく", m1.id);
+  for (let i = 3; i <= 12; i++) await send(i % 2 ? f.authA : f.authB, f.roomA, `架空の投稿${i}`);
+  await send(f.authOtherRoom, f.roomB, "別の部屋の架空の投稿");
+  history = await rows();
+});
+after(async () => { await db?.drop(); });
+
+test("フェーズ2相当のDB（記録なし）: 目印で確かめて記録だけ付け、残りの追加マイグレーションを順に流しても履歴は1件も変わらない", async () => {
+  assert.equal(history.length, 13);
+  assert.equal((await readApplied(db.setup)).length, 0, "最初は記録が無い（real-stack と同じ）");
+  // 記録だけ付ける（SQLは流さない）。DBより先・手前の --through は拒否される
+  await assert.rejects(baseline(db.setup, local, "20261217000001"), /DBに見当たりません/);
+  await assert.rejects(baseline(db.setup, local, "20261215000001"), /すでにDBにある/);
+  assert.equal((await readApplied(db.setup)).length, 0, "拒否されたときは記録も残らない");
+  const marked = await baseline(db.setup, local, PHASE2_LAST);
+  assert.deepEqual(marked, local.filter((m) => m.version <= PHASE2_LAST).map((m) => m.version));
+
+  const before = await snapshot(db.setup);
+  const p = plan(local, await readApplied(db.setup));
+  assert.deepEqual(p.problems, []);
+  assert.deepEqual(p.pending.map((m) => m.version), local.filter((m) => m.version > PHASE2_LAST).map((m) => m.version));
+  const log = [];
+  const done = await applyPending(db.setup, p.pending, { log: (s) => log.push(s) });
+  assert.deepEqual(done, p.pending.map((m) => m.version), "版の昇順に1本ずつ");
+  const after = await snapshot(db.setup);
+  assert.ok(sameHistory(before, after), "既存の投稿・投稿者・順番の指紋が同じ");
+  assert.deepEqual(await rows(), history, "全行（id・部屋・投稿者・seq・時刻・本文・返信先）が同じ");
+  const kinds = (await db.setup.query("select distinct kind, deleted_at is null as alive, image_path is null as noimg from public.messages")).rows;
+  assert.deepEqual(kinds, [{ kind: "text", alive: true, noimg: true }], "既存の投稿は text・取消なし・画像なしとして読める");
+});
+
+test("更新後も新しい投稿が続く（seq は欠番・重複なく続き、フェーズ3の機能も使える）", async () => {
+  const lastA = Math.max(...history.filter((r) => r.room_id === f.roomA).map((r) => Number(r.seq)));
+  const n = await send(f.authB, f.roomA, "更新後の架空の投稿");
+  assert.equal(Number(n.seq), lastA + 1);
+  const st = await asUser(db.setup, { sub: f.authA }, (c) => c.query("select * from public.send_stamp($1, $2, 'party')", [f.roomA, randomUUID()]).then((r) => r.rows[0]));
+  assert.equal(Number(st.seq), lastA + 2); assert.equal(st.kind, "stamp");
+  const rd = await asUser(db.setup, { sub: f.authA }, (c) => c.query("select public.mark_read($1, $2) as v", [f.roomA, st.seq]).then((r) => r.rows[0].v));
+  assert.equal(Number(rd), Number(st.seq));
+  const seen = await asUser(db.setup, { sub: f.authB }, (c) => c.query("select seq from public.messages where room_id = $1 order by seq", [f.roomA]).then((r) => r.rows.map((x) => Number(x.seq))));
+  assert.deepEqual(seen, Array.from({ length: lastA + 2 }, (_, i) => i + 1), "相手から見ても 1..N が欠けずに並ぶ");
+  // 部外者・無効化済みは、更新後も履歴を読めない
+  for (const sub of [f.authC, f.authDisabled, f.authLeft, f.authRevoked]) {
+    const n2 = await asUser(db.setup, { sub }, (c) => c.query("select count(*)::int n from public.messages where room_id = $1", [f.roomA]).then((r) => r.rows[0].n));
+    assert.equal(n2, 0);
+  }
+});
+
+test("もう一度流しても何も起きない（適用済みは二度と流さない）", async () => {
+  const s0 = await snapshot(db.setup);
+  const p = plan(local, await readApplied(db.setup));
+  assert.deepEqual(p.pending, []);
+  assert.deepEqual(await applyPending(db.setup, p.pending), []);
+  assert.ok(sameHistory(s0, await snapshot(db.setup)));
+});
+
+test("途中の1本が失敗したら、その1本は丸ごと巻き戻り、記録されず、後続も流れない", async () => {
+  const d2 = await createTestDb({ migrateThrough: PHASE2_LAST });
+  const dir = mkdtempSync(path.join(tmpdir(), "minna-mig-"));
+  try {
+    const f2 = await seedFixture(d2);
+    await asUser(d2.setup, { sub: f2.authA }, (c) => c.query("select public.send_message($1, $2, '失敗テストの架空の投稿')", [f2.roomA, randomUUID()]));
+    cpSync(MIGRATIONS_DIR, dir, { recursive: true });
+    // 壊れた版（途中まで成功してから失敗する）と、その後ろの版
+    writeFileSync(path.join(dir, "29990101000001_broken.sql"), "create table public.should_not_exist (x int);\nselect 1/0;\n");
+    writeFileSync(path.join(dir, "29990101000002_after.sql"), "create table public.should_not_exist_either (x int);\n");
+    const mine = listLocalMigrations(dir);
+    await baseline(d2.setup, mine, PHASE2_LAST);
+    const s0 = await snapshot(d2.setup);
+    const p = plan(mine, await readApplied(d2.setup));
+    await assert.rejects(applyPending(d2.setup, p.pending), (e) => /29990101000001_broken\.sql/.test(e.message) && e.done.length === local.length - 3);
+    const applied = (await readApplied(d2.setup)).map((a) => a.version);
+    assert.ok(!applied.includes("29990101000001") && !applied.includes("29990101000002"), "失敗した版も後続も記録されない");
+    assert.equal(applied.at(-1), local.at(-1).version, "失敗の手前までは適用済み");
+    const t = (await d2.setup.query("select to_regclass('public.should_not_exist') a, to_regclass('public.should_not_exist_either') b")).rows[0];
+    assert.deepEqual(t, { a: null, b: null }, "失敗した1本の途中までの変更も残らない");
+    assert.ok(sameHistory(s0, await snapshot(d2.setup)));
+    // 指紋が本当に変化を捉えることの確認（追記のみの制約を管理者権限で外して、1文字だけ書き換える）
+    await d2.setup.query("set session_replication_role = replica");
+    await d2.setup.query("update public.messages set body = body || '!' where seq = 1 and room_id = $1", [f2.roomA]);
+    await d2.setup.query("set session_replication_role = origin");
+    assert.equal(sameHistory(s0, await snapshot(d2.setup)), false, "本文が1文字変わっても検出する");
+  } finally { rmSync(dir, { recursive: true, force: true }); await d2.drop(); }
+});
+
+test("CLI（scripts/db-update.mjs）: 接続先の名前を --confirm で確かめないと流さない。status は何も変えない", async () => {
+  const d3 = await createTestDb({ migrateThrough: null });
+  try {
+    const cli = (...args) => spawnSync(process.execPath, ["scripts/db-update.mjs", ...args], { encoding: "utf8", env: { ...process.env, DATABASE_URL: d3.url } });
+    const st = cli("status");
+    assert.equal(st.status, 0, st.stderr);
+    assert.match(st.stdout, new RegExp(`target=local:${d3.name}`));
+    assert.match(st.stdout, /applied=\(なし\)/);
+    assert.ok(!st.stdout.includes(d3.url), "接続文字列は表示しない");
+    const no = cli("apply", "--confirm", "local:somewhere-else");
+    assert.notEqual(no.status, 0); assert.match(no.stderr, /--confirm/);
+    assert.equal((await readApplied(d3.setup)).length, 0);
+    const yes = cli("apply", "--confirm", `local:${d3.name}`, "--through", PHASE2_LAST);
+    assert.equal(yes.status, 0, yes.stderr + yes.stdout);
+    assert.deepEqual((await readApplied(d3.setup)).map((a) => a.version), local.filter((m) => m.version <= PHASE2_LAST).map((m) => m.version));
+    const rest = cli("apply", "--confirm", `local:${d3.name}`);
+    assert.equal(rest.status, 0, rest.stderr + rest.stdout);
+    assert.match(rest.stdout, /unchanged=true/);
+    assert.equal((await readApplied(d3.setup)).length, local.length);
+  } finally { await d3.drop(); }
+});

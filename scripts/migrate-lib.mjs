@@ -1,0 +1,211 @@
+// DB更新（マイグレーション）の共通部品。クラウド検証用DB・隔離ローカルDBの両方で同じ手順を使う（docs/cloud-verification.md §4）。
+// 方針:
+//  - リセットしない。適用済みは二度と流さない。順番は supabase/migrations のファイル名（14桁の版）だけで決める。
+//  - 追加だけ（データを消す・表や列を落とす文を含むマイグレーションは、流す前に止める）。
+//  - 1本ずつ1トランザクション。失敗したらその1本は丸ごと巻き戻り、記録もされず、そこで止まる（後続は流さない）。
+//  - 適用の記録は Supabase CLI と同じ表 supabase_migrations.schema_migrations（version / statements / name）に残す。
+//  - 前後で「既存の投稿・投稿者・順番」の指紋を取り、1件でも変わっていたら失敗にする（本文は md5 にしてから比べ、表示しない）。
+import { createHash } from "node:crypto";
+import { readFileSync, readdirSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import path from "node:path";
+
+export const MIGRATIONS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../supabase/migrations");
+const FILE_RE = /^(\d{14})_([a-z0-9_]+)\.sql$/;
+
+export const sha256 = (s) => createHash("sha256").update(s).digest("hex");
+
+/** リポジトリのマイグレーション一覧（版の昇順）。名前の形が違うファイルがあれば止める。 */
+export function listLocalMigrations(dir = MIGRATIONS_DIR) {
+  const files = readdirSync(dir).filter((f) => f.endsWith(".sql")).sort();
+  return files.map((file) => {
+    const m = FILE_RE.exec(file);
+    if (!m) throw new Error(`マイグレーションの名前が規則（14桁の版_英小文字.sql）と違います: ${file}`);
+    const sql = readFileSync(path.join(dir, file), "utf8");
+    return { version: m[1], name: m[2], file, sql, sha: sha256(sql) };
+  });
+}
+
+/** コメントと $$…$$（関数の本体。定義するだけで、その場では実行されない）を取り除いた、実行される文だけの文字列。 */
+export function executableText(sql) {
+  let s = sql.replace(/\$([A-Za-z_]*)\$[\s\S]*?\$\1\$/g, " ");
+  s = s.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/--[^\n]*/g, " ");
+  s = s.replace(/'(?:[^']|'')*'/g, "''"); // 文字列の中身は見ない
+  return s.replace(/\s+/g, " ").toLowerCase();
+}
+
+// 「追加だけ」の検査。データや表を消す文は、流す前に止める。
+// 置き換え（drop policy / drop function / drop trigger / drop constraint → 同じ名前で作り直す）は、データを消さないので許す。
+const DESTRUCTIVE = [
+  [/\btruncate\b/, "TRUNCATE（全行削除）"],
+  [/\bdelete\s+from\b/, "DELETE（行の削除）"],
+  [/\bdrop\s+(table|schema|database|view|materialized\s+view|sequence|type|domain|extension|owned)\b/, "DROP TABLE/SCHEMA/VIEW 等（入れ物ごと削除）"],
+  [/\balter\s+table\b[^;]*\bdrop\s+(column\b|(?!constraint\b)(?!default\b)(?!not\b)[a-z_"])/, "ALTER TABLE … DROP COLUMN（列の削除）"],
+  [/\balter\s+table\b[^;]*\brename\b/, "RENAME（既存の名前の変更。古いアプリが動かなくなる）"],
+  [/\balter\s+table\b[^;]*\balter\s+(column\s+)?[a-z_"]+\s+(set\s+data\s+)?type\b/, "列の型の変更（既存データを書き換える）"],
+  [/\bupdate\s+public\.(messages|participants|rooms|room_members)\b/, "既存の投稿・参加者・部屋の書き換え"],
+  [/\breset\b|\bdb\s+reset\b/, "RESET"],
+  [/\bvacuum\s+full\b|\bcluster\b/, "表の作り直し（長時間のロック）"],
+];
+export function lintAdditive(sql) {
+  const t = executableText(sql);
+  return DESTRUCTIVE.filter(([re]) => re.test(t)).map(([, why]) => why);
+}
+
+// 既に手で流してあり、記録が無いDB（例: real-stack の psql で作ったフェーズ2相当のDB）を、記録だけ合わせるための目印。
+// 目印が無い版は「記録だけ付ける（baseline）」ことができない（必ず流す）。
+export const PROBES = {
+  "20261215000001": "select to_regclass('public.messages') is not null and to_regprocedure('public.whoami()') is not null",
+  "20261216000001": "select to_regclass('public.invitations') is not null",
+  "20261216000002": "select to_regclass('public.room_author_profiles') is not null",
+  "20261217000001": "select to_regclass('public.room_read_state') is not null",
+  "20261217000002": "select to_regclass('public.image_purge_queue') is not null",
+  "20261217000003": "select to_regprocedure('public.is_signing_operation()') is not null",
+};
+
+const TRACK_DDL = `
+create schema if not exists supabase_migrations;
+create table if not exists supabase_migrations.schema_migrations (version text not null primary key, statements text[], name text);`;
+
+export async function readApplied(client) {
+  const exists = (await client.query("select to_regclass('supabase_migrations.schema_migrations') is not null as e")).rows[0].e;
+  if (!exists) return [];
+  return (await client.query("select version, name, statements from supabase_migrations.schema_migrations order by version")).rows;
+}
+
+/**
+ * 適用済みとリポジトリを突き合わせる。
+ * - 適用済みは、リポジトリの先頭から隙間なく並んでいなければならない（途中に抜け・順番違い・リポジトリに無い版 → 止める）。
+ * - このスクリプトが記録したもの（statements が1要素）は、中身が今のファイルと同じでなければならない（適用後の書き換え → 止める）。
+ */
+export function plan(local, applied, { through } = {}) {
+  const problems = [];
+  const localByVersion = new Map(local.map((m) => [m.version, m]));
+  for (const a of applied) if (!localByVersion.has(a.version)) problems.push(`DBに記録があるが、リポジトリに無い版: ${a.version}（別のブランチ・別の環境のDBの可能性）`);
+  const appliedSet = new Set(applied.map((a) => a.version));
+  let seenGap = false;
+  for (const m of local) {
+    if (appliedSet.has(m.version)) {
+      if (seenGap) problems.push(`順番違い: ${m.version} は適用済みなのに、それより前の版が未適用`);
+    } else seenGap = true;
+  }
+  for (const a of applied) {
+    const m = localByVersion.get(a.version);
+    if (m && Array.isArray(a.statements) && a.statements.length === 1 && sha256(a.statements[0]) !== m.sha) {
+      problems.push(`適用後にファイルが書き換えられています: ${m.file}（既存の版は書き換えず、新しい版を足してください）`);
+    }
+  }
+  if (through && !localByVersion.has(through)) problems.push(`--through の版がリポジトリにありません: ${through}`);
+  const pending = local.filter((m) => !appliedSet.has(m.version) && (!through || m.version <= through));
+  const lint = pending.map((m) => ({ file: m.file, violations: lintAdditive(m.sql) })).filter((x) => x.violations.length);
+  for (const l of lint) problems.push(`追加だけではない文があります: ${l.file}: ${l.violations.join(" / ")}`);
+  return { pending, problems, applied: applied.map((a) => a.version) };
+}
+
+/**
+ * 既存の投稿・投稿者・順番の指紋（本文は md5 にして混ぜる。本文そのものは返さない）。
+ * messages が無いDB（何も流していない）では null。
+ */
+export async function snapshot(client) {
+  const has = (await client.query("select to_regclass('public.messages') is not null as e")).rows[0].e;
+  if (!has) return null;
+  const r = (await client.query(`
+    select count(*)::int as messages,
+           coalesce(md5(string_agg(concat_ws('|', id, room_id, sender_id, seq, extract(epoch from created_at)::text, md5(body), reply_to_id), ',' order by room_id, seq)), '') as digest
+    from public.messages`)).rows[0];
+  const p = (await client.query(`
+    select count(*)::int as participants,
+           coalesce(md5(string_agg(concat_ws('|', id, kind, display_name, auth_user_id), ',' order by id)), '') as digest
+    from public.participants`)).rows[0];
+  const rooms = (await client.query(`
+    select coalesce(json_agg(json_build_object('room_id', room_id, 'count', n, 'max_seq', mx) order by room_id), '[]'::json) as v
+    from (select room_id, count(*)::int n, max(seq)::int mx from public.messages group by room_id) x`)).rows[0].v;
+  return { messages: r.messages, messagesDigest: r.digest, participants: p.participants, participantsDigest: p.digest, rooms };
+}
+
+export function sameHistory(before, after) {
+  if (!before) return true; // 何も無かったDB
+  return !!after && before.messages === after.messages && before.messagesDigest === after.messagesDigest
+    && before.participants === after.participants && before.participantsDigest === after.participantsDigest;
+}
+
+/** 1本ずつ1トランザクションで流す。失敗した1本は丸ごと巻き戻り、そこで止める。 */
+export async function applyPending(client, pending, { log = () => {}, lockTimeout = "10s", statementTimeout = "5min" } = {}) {
+  await client.query(TRACK_DDL);
+  const done = [];
+  for (const m of pending) {
+    const t0 = Date.now();
+    await client.query("begin");
+    try {
+      await client.query(`set local lock_timeout = '${lockTimeout}'`);
+      await client.query(`set local statement_timeout = '${statementTimeout}'`);
+      // 同時に2人が流さないように（同じDBへの二重実行は、片方が待ってから「適用済み」を見て何もしない）
+      await client.query("select pg_advisory_xact_lock(hashtext('minna-no-oheya:migrate'))");
+      const already = (await client.query("select 1 from supabase_migrations.schema_migrations where version = $1", [m.version])).rowCount;
+      if (already) { await client.query("rollback"); log(`skip ${m.file}（他の実行が先に適用済み）`); continue; }
+      await client.query(m.sql);
+      await client.query("insert into supabase_migrations.schema_migrations (version, statements, name) values ($1, $2, $3)", [m.version, [m.sql], m.name]);
+      await client.query("commit");
+      done.push(m.version);
+      log(`applied ${m.file} (${Date.now() - t0}ms)`);
+    } catch (e) {
+      await client.query("rollback").catch(() => {});
+      const err = new Error(`${m.file} の適用に失敗しました。この1本は巻き戻り、記録もしていません。後続は流していません: ${e.message}`);
+      err.version = m.version; err.done = done;
+      throw err;
+    }
+  }
+  return done;
+}
+
+/** 記録の無いDBに、目印で確かめた版だけ「適用済み」の記録を付ける（SQLは流さない）。 */
+export async function baseline(client, local, through, { log = () => {} } = {}) {
+  const applied = await readApplied(client);
+  if (applied.length) throw new Error("すでに適用の記録があります。baseline は記録の無いDBにだけ使えます。");
+  const targets = local.filter((m) => m.version <= through);
+  if (!targets.length || targets.at(-1).version !== through) throw new Error(`--through の版がリポジトリにありません: ${through}`);
+  for (const m of local) {
+    const probe = PROBES[m.version];
+    const present = probe ? Object.values((await client.query(probe)).rows[0])[0] : null;
+    if (m.version <= through) {
+      if (!probe) throw new Error(`${m.file} には目印が無いため、記録だけを付けられません（流して適用してください）。`);
+      if (present !== true) throw new Error(`${m.file} がDBに見当たりません。--through が実際のDBより先です。`);
+    } else if (present === true) {
+      throw new Error(`${m.file} がすでにDBにあるようです。--through が実際のDBより手前です。`);
+    }
+  }
+  await client.query("begin");
+  try {
+    await client.query(TRACK_DDL);
+    for (const m of targets) await client.query("insert into supabase_migrations.schema_migrations (version, statements, name) values ($1, $2, $3)", [m.version, [m.sql], m.name]);
+    await client.query("commit");
+  } catch (e) { await client.query("rollback").catch(() => {}); throw e; }
+  for (const m of targets) log(`baseline ${m.file}`);
+  return targets.map((m) => m.version);
+}
+
+/**
+ * 接続先の「名前」（確認用）。誤った接続先に流さないため、CLIは --confirm にこの値を要求する。
+ *  - Supabase の直接接続 db.<ref>.supabase.co → <ref>
+ *  - Supabase の Session pooler（ユーザー名 postgres.<ref>）→ <ref>
+ *  - 127.0.0.1 / localhost / Unixソケット → local:<DB名>
+ */
+export function targetName(connectionString) {
+  const u = new URL(connectionString);
+  const host = decodeURIComponent(u.hostname || u.searchParams.get("host") || "");
+  const db = decodeURIComponent(u.pathname.replace(/^\//, "")) || "postgres";
+  const direct = /^db\.([a-z0-9]{20})\.supabase\.co$/.exec(host);
+  if (direct) return direct[1];
+  const pooled = /^postgres\.([a-z0-9]{20})$/.exec(decodeURIComponent(u.username));
+  if (pooled && /\.pooler\.supabase\.com$/.test(host)) return pooled[1];
+  if (!host || host === "127.0.0.1" || host === "localhost" || host.startsWith("/")) return `local:${db}`;
+  return `host:${host}/${db}`;
+}
+
+/** Transaction pooler（:6543）は1本を1トランザクションで流す前提と合わないので使わない。 */
+export function rejectUnsupported(connectionString) {
+  const u = new URL(connectionString);
+  if (/\.pooler\.supabase\.com$/.test(u.hostname) && u.port === "6543") {
+    throw new Error("Transaction pooler（ポート6543）には対応しません。Session pooler（5432）か直接接続を使ってください。");
+  }
+}
