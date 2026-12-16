@@ -2,7 +2,7 @@
   "name": "minna-no-oheya",
   "version": "0.0.0",
   "private": true,
-  "description": "みんなのお部屋 本体（フェーズ1：招待メンバーのテキストチャットとiPhone PWA）",
+  "description": "みんなのお部屋 本体（フェーズ2：招待メンバーのテキストチャット・管理者による招待と無効化・iPhone PWA）",
   "engines": {
     "node": ">=22.0.0 <23",
     "npm": ">=10"
@@ -12,12 +12,16 @@
     "build": "next build",
     "start": "next start",
     "typecheck": "tsc --noEmit",
-    "test:unit": "node --test \"tests/unit/*.test.ts\"",
+    "test:unit": "node --test \"tests/unit/*.test.ts\" \"tests/unit/*.test.mjs\"",
     "test:db": "node --test \"tests/db/*.test.mjs\"",
     "test": "npm run test:unit && npm run test:db",
     "smoke": "node scripts/smoke.mjs",
     "icons": "node scripts/make-icons.mjs",
-    "test:proxy": "node --test \"tests/proxy/*.test.mjs\""
+    "test:proxy": "node --test \"tests/proxy/*.test.mjs\"",
+    "test:real": "node scripts/real-stack.mjs test",
+    "stack:up": "node scripts/real-stack.mjs up && node scripts/real-stack.mjs migrate",
+    "stack:down": "node scripts/real-stack.mjs down",
+    "admin": "node scripts/admin.mjs"
   },
   "dependencies": {
     "@supabase/ssr": "0.12.7",

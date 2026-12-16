@@ -1,14 +1,16 @@
 "use client";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { RealtimeChannel } from "@supabase/supabase-js";
 import { createBrowserSupabase } from "@/lib/supabase/browser";
 import { RoomController } from "@/lib/room-controller";
 import { dayKeyJst, formatDayJst, formatTimeJst, MAX_BODY, validateBody } from "@/lib/format";
 
-export type Person = { id: string; kind: "human" | "agent"; display_name: string; avatar_key: string; status: string };
+export type Person = { id: string; kind: "human" | "agent"; display_name: string; avatar_key: string; status: string; former?: boolean };
 export type Msg = { id: string; seq: number; sender_id: string; body: string; created_at: string; client_message_id: string };
 
 const COLS = "id, seq, sender_id, body, created_at, client_message_id";
+// 開いたままの画面が「権限を失ったこと」に気づくまでの上限の目安（表示中のみ。復帰・送信失敗・認証切れでは即時に確認する）。docs/design.md §12.7
+export const ACCESS_CHECK_MS = 10_000;
 const PALETTE = ["#d9822b", "#4a7fb5", "#8a5fb0", "#3f7f5f", "#b5503f", "#6b7b8c"];
 const colorOf = (key: string) => PALETTE[[...key].reduce((a, c) => a + c.charCodeAt(0), 0) % PALETTE.length];
 
@@ -33,6 +35,29 @@ export function Chat(props: {
   const logRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
   const [text, setText] = useState("");
+  const [locked, setLocked] = useState(false);
+  const lockedRef = useRef(false);
+
+  // 権限を失った（無効化・退会・取り消し・認証切れ）ときは、表示中の内容を閉じて購読をやめ、この端末のログインも外す。
+  // ※ 端末にすでに表示された内容を遠隔で消せるとは約束しない。ここで閉じるのは、この画面が持っている表示と購読だけ。
+  const lock = useCallback(async () => {
+    if (lockedRef.current) return;
+    lockedRef.current = true;
+    setLocked(true);
+    await supabase.removeAllChannels();
+    // サーバーへの通信なしで、この端末のログイン情報（Cookie）を確実に消す。通信が失敗しても残さない。
+    // （サーバー側の取り消しは管理者の無効化でAuth側も停止済み。ここは端末側の後始末）
+    await supabase.auth.signOut({ scope: "local" });
+  }, [supabase]);
+
+  // RLSは「見えない」を空の結果で返すだけなので、拒否と「新着なし」を区別するために whoami で確かめる。
+  // 通信エラーは判断を保留（閉じない）。認証切れ（PostgREST の JWT エラー）と、自分と違う/null は閉じる。
+  const verifyAccess = useCallback(async () => {
+    if (lockedRef.current) return;
+    const { data, error } = await supabase.rpc("whoami");
+    if (error) { if (/^PGRST30\d$/.test(error.code)) await lock(); return; }
+    if (data !== meId) await lock();
+  }, [supabase, meId, lock]);
 
   // 送受信の状態はコントローラーが持つ（lib/room-controller.ts）。画面は表示するだけ。
   const ctl = useMemo(
@@ -44,6 +69,7 @@ export function Chat(props: {
         onChange: () => force((n) => n + 1),
         rpcSend: async (cmid, body) => {
           const { data, error } = await supabase.rpc("send_message", { p_room_id: room.id, p_client_message_id: cmid, p_body: body });
+          if (error?.code === "42501") void verifyAccess(); // 権限がない（無効化など）: 画面を閉じる判断へ
           if (error || !data) throw error ?? new Error("empty");
           return data as Msg;
         },
@@ -60,12 +86,13 @@ export function Chat(props: {
         },
       }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [supabase, room.id],
+    [supabase, room.id, verifyAccess],
   );
   const snap = ctl.snapshot();
   const byId = useMemo(() => new Map(people.map((p) => [p.id, p])), [people]);
 
-  // 受信: 非公開Broadcast（本文なし）は「取り直しの合図」。表示は常にDBから取った行だけ。
+  // 受信: 自分宛ての非公開Broadcast（member:<自分のID>。本文なし）は「取り直しの合図」。表示は常にDBから取った行だけ。
+  // 通知はサーバーが送信の瞬間に「有効なメンバー」だけの宛先へ送る。無効化されると、この購読には何も届かなくなる（§12.7）。
   useEffect(() => {
     let channel: RealtimeChannel | null = null;
     let cancelled = false;
@@ -73,27 +100,33 @@ export function Chat(props: {
       await supabase.realtime.setAuth();
       if (cancelled) return;
       channel = supabase
-        .channel(`room:${room.id}`, { config: { private: true } })
+        .channel(`member:${meId}`, { config: { private: true } })
         .on("broadcast", { event: "message_created" }, ({ payload }) => {
-          void ctl.notify(Number((payload as { seq?: unknown }).seq));
+          const p = payload as { seq?: unknown; room_id?: unknown };
+          if (p.room_id !== room.id) return;
+          void ctl.notify(Number(p.seq));
         })
         .subscribe((status) => {
-          if (status === "SUBSCRIBED") void ctl.sync(); // 初回接続・再接続のたびに取り直す
-          if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") ctl.setSyncError(true);
+          if (status === "SUBSCRIBED") { void verifyAccess(); void ctl.sync(); } // 初回接続・再接続のたびに確認して取り直す
+          if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") { ctl.setSyncError(true); void verifyAccess(); }
         });
     })();
-    const wake = () => { if (document.visibilityState === "visible") void ctl.sync(); };
+    const wake = () => { if (document.visibilityState === "visible") { void verifyAccess(); void ctl.sync(); } };
+    const timer = setInterval(() => { if (document.visibilityState === "visible") void verifyAccess(); }, ACCESS_CHECK_MS);
+    const { data: sub } = supabase.auth.onAuthStateChange((event) => { if (event === "SIGNED_OUT") void lock(); });
     document.addEventListener("visibilitychange", wake);
     window.addEventListener("online", wake);
     window.addEventListener("pageshow", wake);
     return () => {
       cancelled = true;
+      clearInterval(timer);
+      sub.subscription.unsubscribe();
       document.removeEventListener("visibilitychange", wake);
       window.removeEventListener("online", wake);
       window.removeEventListener("pageshow", wake);
       if (channel) void supabase.removeChannel(channel);
     };
-  }, [supabase, room.id, ctl]);
+  }, [supabase, room.id, meId, ctl, verifyAccess, lock]);
 
   // キーボードで送信欄が隠れないよう、見えている高さに合わせる（iOSはvisualViewportだけが縮む）。
   useEffect(() => {
@@ -131,6 +164,18 @@ export function Chat(props: {
     void ctl.send(body);
   };
 
+  if (locked) {
+    return (
+      <main className="login">
+        <div role="alert" data-testid="locked">
+          <h1>みんなのお部屋</h1>
+          <p className="notice">このお部屋は、いまご利用いただけません。表示していた内容は閉じました。</p>
+          <a href="/login">ログイン画面へ</a>
+        </div>
+      </main>
+    );
+  }
+
   let lastDay = "";
   const items = shown.map((m) => ({ key: m.id, m }));
 
@@ -141,7 +186,7 @@ export function Chat(props: {
         <form action={props.signOutAction}><button className="link" type="submit">ログアウト</button></form>
       </header>
       <div className="members" aria-label="メンバー">
-        {people.map((p) => (
+        {people.filter((p) => !p.former).map((p) => (
           <div className="member" key={p.id}>
             <Avatar p={p} small />
             <span>{p.display_name}</span>
@@ -157,6 +202,7 @@ export function Chat(props: {
       )}
       <div
         className="log"
+        data-testid="chat-log"
         ref={logRef}
         onScroll={(e) => { const el = e.currentTarget; stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80; }}
       >

@@ -1,0 +1,125 @@
+// 管理者専用の操作（招待・有効化・取り消し・無効化・再有効化・片付け）。ブラウザ・アプリ本体からは使わない。
+// service_role 鍵を使うので、実行できるのはローカル（127.0.0.1 / localhost）の検証スタックだけ。
+// 守ること:
+//  - AuthのユーザーIDで結びつける。メールアドレスだけで部屋に入れる経路はない（DB関数が app_metadata.invitation_id を照合）。
+//  - 途中で失敗したら、未許可のまま止まる（アクセスは「有効化」まで開かない）。再実行しても二重登録・権限昇格しない。
+//  - 出力・ログは 時刻・内部ID・変更種別 だけ。メール・パスワード・鍵・本文は出さない。
+import { createClient } from "@supabase/supabase-js";
+
+export const LOCAL_URL = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?\/?$/;
+// 架空の招待先だけ許可する（実在の人のメールを誤って入れない）。予約済みドメイン（RFC 2606）のみ。
+export const FICTIONAL_EMAIL = /^[^@\s]+@([^@\s]+\.)?(example\.(com|org|net)|[^@\s.]+\.(test|invalid|example))$/i;
+const BAN_FOREVER = "876000h"; // 約100年。reactivate で解除する
+
+export function createAdmin({ url, serviceKey }) {
+  if (!LOCAL_URL.test(url ?? "")) throw new Error("SUPABASE_URL はローカル（127.0.0.1 / localhost）だけを許可します。中止。");
+  if (!serviceKey) throw new Error("SUPABASE_SERVICE_ROLE_KEY（ローカルの値）が必要です。中止。");
+  return createClient(url, serviceKey, { auth: { persistSession: false, autoRefreshToken: false } });
+}
+
+const must = ({ data, error }, what) => {
+  if (error) throw new Error(`${what}: ${error.message}`);
+  return data;
+};
+
+/** 状態の種類ごとに1行（時刻・内部ID・変更種別だけ）。 */
+export const logLine = (kind, ids) => `${new Date().toISOString()} ${kind} ${Object.entries(ids).filter(([, v]) => v).map(([k, v]) => `${k}=${v}`).join(" ")}`;
+
+async function findAuthUserByInvitation(admin, invitationId) {
+  for (let page = 1; page <= 50; page++) {
+    const { data, error } = await admin.auth.admin.listUsers({ page, perPage: 200 });
+    if (error) throw new Error(`Auth一覧: ${error.message}`);
+    const hit = data.users.find((u) => u.app_metadata?.invitation_id === invitationId);
+    if (hit) return hit;
+    if (data.users.length < 200) return null;
+  }
+  return null;
+}
+
+/**
+ * 招待を用意して、認証アカウントを結びつけるところまで（有効化はしない）。何度呼んでも同じ結果。
+ * @param passwordSink 新しく作ったアカウントの初期パスワードの受け渡し先（画面・ログには出さない）。
+ */
+export async function inviteHuman(admin, { roomId, handle, displayName, email, avatarKey = "default", ttlDays = 7 }, passwordSink) {
+  if (!FICTIONAL_EMAIL.test(email ?? "")) throw new Error("架空の招待先（example.* / .test / .invalid ドメイン）だけを許可します。");
+  let inv = must(await admin.rpc("admin_prepare_invitation", { p_room_id: roomId, p_handle: handle, p_display_name: displayName, p_avatar_key: avatarKey, p_ttl: `${ttlDays} days` }), "招待の用意");
+  if (inv.state === "revoked" || inv.state === "expired") throw new Error(`この招待は ${inv.state} です。新しい handle で用意し直してください。`);
+  if (inv.state !== "preparing") return { ...pick(inv), created: false }; // ready / activated: 何もしない（再処理で増えない）
+
+  // 準備途中: この招待のために作った認証ユーザーがすでにあれば再利用（前回の途中失敗からの復旧）。なければ作る。
+  let user = await findAuthUserByInvitation(admin, inv.id);
+  let createdNow = false;
+  if (!user) {
+    const password = randomPassword();
+    const { data, error } = await admin.auth.admin.createUser({ email, password, email_confirm: true, app_metadata: { invitation_id: inv.id } });
+    if (error) throw new Error(`認証アカウントの作成に失敗（未許可のまま停止）: ${error.message}`);
+    user = data.user; createdNow = true;
+    await passwordSink?.({ handle, email, password });
+  }
+  const bound = await admin.rpc("admin_bind_auth_user", { p_invitation_id: inv.id, p_auth_user_id: user.id });
+  if (bound.error) {
+    if (createdNow) await admin.auth.admin.deleteUser(user.id).catch(() => {}); // 作ったばかりの孤児は片付ける
+    throw new Error(`結びつけに失敗（未許可のまま停止）: ${bound.error.message}`);
+  }
+  inv = bound.data;
+  return { ...pick(inv), created: createdNow };
+}
+
+export async function activateInvitation(admin, invitationId) {
+  return pick(must(await admin.rpc("admin_activate_invitation", { p_invitation_id: invitationId }), "有効化"));
+}
+
+export async function revokeInvitation(admin, invitationId) {
+  const inv = must(await admin.rpc("admin_revoke_invitation", { p_invitation_id: invitationId }), "招待の取り消し");
+  if (inv.auth_user_id) must(await admin.auth.admin.updateUserById(inv.auth_user_id, { ban_duration: BAN_FOREVER }).then((r) => ({ data: r.data, error: r.error })), "認証アカウントの停止");
+  return pick(inv);
+}
+
+/**
+ * 無効化。先にDBで権限を切り（読み取り・送信・購読・通知の宛先から即時に外れる）、次にAuth側を停止する（更新トークンでの再取得を止める）。
+ * 戻り値の時刻は、反映時間の記録用（t0=操作開始, t1=DB確定, t2=Auth停止）。
+ */
+export async function deactivateMember(admin, participantId, { state = "revoked" } = {}) {
+  const p = must(await admin.from("participants").select("auth_user_id").eq("id", participantId).single(), "参加者の確認");
+  const t0 = Date.now();
+  const rooms = must(await admin.rpc("admin_deactivate_member", { p_participant_id: participantId, p_state: state }), "無効化");
+  const t1 = Date.now();
+  if (p.auth_user_id) must(await admin.auth.admin.updateUserById(p.auth_user_id, { ban_duration: BAN_FOREVER }), "認証アカウントの停止（DBの権限は切断済み。再実行してください）");
+  return { rooms, t0, t1, t2: Date.now() };
+}
+
+export async function reactivateMember(admin, participantId, roomId) {
+  const p = must(await admin.from("participants").select("auth_user_id").eq("id", participantId).single(), "参加者の確認");
+  const res = must(await admin.rpc("admin_reactivate_member", { p_participant_id: participantId, p_room_id: roomId }), "再有効化");
+  if (p.auth_user_id) must(await admin.auth.admin.updateUserById(p.auth_user_id, { ban_duration: "none" }), "認証アカウントの停止解除");
+  return res;
+}
+
+/** 片付け（テスト用アカウントの期限後・終了後）: 無効化 → 結びつけを外す → 認証ユーザーを削除。投稿・表示名は残る。 */
+export async function cleanupMember(admin, participantId) {
+  await deactivateMember(admin, participantId);
+  const authId = must(await admin.rpc("admin_unbind_auth_user", { p_participant_id: participantId }), "結びつけの解除");
+  if (authId) must(await admin.auth.admin.deleteUser(authId), "認証ユーザーの削除");
+  return { removedAuthUser: !!authId };
+}
+
+export async function expireStale(admin) {
+  return must(await admin.rpc("admin_expire_stale"), "期限切れの整理");
+}
+
+/** 一覧（内部IDと状態だけ。メール・パスワードは出さない）。 */
+export async function listState(admin, roomId) {
+  const invitations = must(await admin.from("invitations").select("id, handle, participant_id, state, expires_at").eq("room_id", roomId).order("created_at"), "招待一覧");
+  const members = must(await admin.from("room_members").select("participant_id, role, state").eq("room_id", roomId), "メンバー一覧");
+  const people = must(await admin.from("participants").select("id, kind, status"), "参加者一覧");
+  const st = new Map(people.map((p) => [p.id, p]));
+  return {
+    invitations,
+    members: members.map((m) => ({ ...m, kind: st.get(m.participant_id)?.kind, status: st.get(m.participant_id)?.status })),
+  };
+}
+
+const pick = (i) => ({ invitationId: i.id, participantId: i.participant_id, state: i.state, expiresAt: i.expires_at });
+
+import { randomBytes } from "node:crypto";
+const randomPassword = () => randomBytes(18).toString("base64url");

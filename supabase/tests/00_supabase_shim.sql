@@ -9,7 +9,7 @@ create role authenticated nologin;
 create role service_role nologin bypassrls;
 
 create schema auth;
-create table auth.users (id uuid primary key default gen_random_uuid());
+create table auth.users (id uuid primary key default gen_random_uuid(), raw_app_meta_data jsonb not null default '{}');  -- 本物のauth.usersの一部の列だけ
 create function auth.uid() returns uuid language sql stable as $$
   select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid
 $$;

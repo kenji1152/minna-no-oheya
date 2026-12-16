@@ -23,8 +23,8 @@ test("11.1 同じclient_message_idを同時に8回送っても保存は1件、�
     const { rows: saved } = await db.setup.query("select id, seq from public.messages where room_id=$1 and client_message_id=$2", [f.roomA, cmid]);
     assert.equal(saved.length, 1, "messagesの該当行は1件");
     assert.equal(saved[0].id, rows[0].id);
-    const { rows: ev } = await db.setup.query("select payload from realtime.messages where topic=$1 and payload->>'id'=$2", [`room:${f.roomA}`, rows[0].id]);
-    assert.equal(ev.length, 1, "通知（疑似Broadcast）も1回だけ");
+    const { rows: ev } = await db.setup.query("select topic from realtime.messages where payload->>'id'=$1 order by topic", [rows[0].id]);
+    assert.deepEqual(ev.map((e) => e.topic).sort(), [`member:${f.pA}`, `member:${f.pB}`].sort(), "通知（疑似Broadcast）は有効な2人の宛先に1回ずつだけ");
   } finally { await Promise.all(clients.map((c) => c.end())); }
 });
 
@@ -187,7 +187,7 @@ test("関数・ヘルパーの実行権限: anonはsend_messageを呼べず、�
   assert.equal(await exec("anon", "public.send_message(uuid,uuid,text,uuid)"), false);
   assert.equal(await exec("authenticated", "public.send_message(uuid,uuid,text,uuid)"), true);
   assert.equal(await exec("anon", "public.is_active_human_member(uuid)"), false);
-  assert.equal(await exec("anon", "public.can_read_room_topic(text)"), false);
+  assert.equal(await exec("anon", "public.can_subscribe_member_topic(text)"), false);
   assert.equal(await exec("authenticated", "public.notify_message_created()"), false);
   assert.equal(await exec("authenticated", "public.current_participant_id()"), false);
 });
@@ -208,28 +208,36 @@ test("プロフィール: メンバーはname/avatar/statusを読めるが、aut
 
 test("全テーブルでRLSが有効", async () => {
   const { rows } = await db.setup.query("select relname, relrowsecurity from pg_class where relnamespace='public'::regnamespace and relkind='r'");
-  assert.deepEqual(rows.map((r) => r.relname).sort(), ["messages", "participants", "room_members", "rooms"]);
+  assert.deepEqual(rows.map((r) => r.relname).sort(), ["access_audit", "invitations", "messages", "participants", "room_members", "rooms"]);
   for (const r of rows) assert.equal(r.relrowsecurity, true, r.relname);
 });
 
-// ======================= §4.4 Realtime（疑似） =======================
-test("Realtime購読ポリシー（疑似）: 部屋のメンバーだけがその部屋のトピックを購読できる", async () => {
-  const topicA = `room:${f.roomA}`, topicB = `room:${f.roomB}`;
+// ======================= §4.4 / §12.7 Realtime（疑似） =======================
+test("Realtime購読ポリシー（疑似）: 自分の宛先 member:<自分のID> だけを購読できる。旧 room:<部屋> は誰も購読できない", async () => {
   const visible = (sub, topic, role = "authenticated") => asUser(db.setup, { sub, role, topic }, (c) =>
     c.query("select count(*)::int n from realtime.messages where topic = realtime.topic()").then((x) => x.rows[0].n));
-  assert.ok(await visible(f.authA, topicA) > 0, "Aは部屋Aを購読できる");
-  assert.ok(await visible(f.authB, topicA) > 0, "Bは部屋Aを購読できる");
-  for (const k of ["authC", "authDisabled", "authLeft", "authRevoked", "authOtherRoom"]) assert.equal(await visible(f[k], topicA), 0, `${k}は部屋Aを購読できない`);
-  assert.equal(await visible(f.authA, topicB), 0, "Aは他人の部屋Bを購読できない");
-  assert.equal(await visible(f.authA, "room:not-a-uuid"), 0, "不正なトピックは拒否");
+  await send(db.setup, f.authA, f.roomA, randomUUID(), "宛先テスト");
+  assert.ok(await visible(f.authA, `member:${f.pA}`) > 0, "Aは自分の宛先を購読できる");
+  assert.ok(await visible(f.authB, `member:${f.pB}`) > 0, "Bは自分の宛先を購読できる");
+  assert.equal(await visible(f.authA, `member:${f.pB}`), 0, "Aは他人（B）の宛先を購読できない");
+  assert.equal(await visible(f.authB, `member:${f.pA}`), 0, "Bは他人（A）の宛先を購読できない");
+  for (const k of ["authC", "authDisabled", "authLeft", "authRevoked", "authOtherRoom"]) {
+    assert.equal(await visible(f[k], `member:${f.pA}`), 0, `${k}はAの宛先を購読できない`);
+  }
+  assert.equal(await visible(f.authA, `room:${f.roomA}`), 0, "旧方式の部屋トピックは誰も購読できない（共有トピックの認可キャッシュに頼らない）");
+  assert.equal(await visible(f.authA, "member:not-a-uuid"), 0, "不正なトピックは拒否");
   assert.equal(await visible(f.authA, ""), 0, "トピックなしは拒否");
-  await denied(visible(null, topicA, "anon"));
+  await denied(visible(null, `member:${f.pA}`, "anon"));
 });
 
 test("Realtime: クライアントからのBroadcast送信（INSERT）は許可されない。通知にmessage本文は含まれない", async () => {
-  await denied(asUser(db.setup, { sub: f.authA, topic: `room:${f.roomA}` }, (c) =>
-    c.query("insert into realtime.messages (topic, extension, event, payload, private) values ($1,'broadcast','message_created','{}',true)", [`room:${f.roomA}`])));
-  const { rows } = await db.setup.query("select payload from realtime.messages where topic=$1", [`room:${f.roomA}`]);
+  await denied(asUser(db.setup, { sub: f.authA, topic: `member:${f.pA}` }, (c) =>
+    c.query("insert into realtime.messages (topic, extension, event, payload, private) values ($1,'broadcast','message_created','{}',true)", [`member:${f.pA}`])));
+  const { rows } = await db.setup.query("select payload, topic, private from realtime.messages");
   assert.ok(rows.length > 0);
-  for (const r of rows) assert.deepEqual(Object.keys(r.payload).sort(), ["id", "seq"], "通知はidとseqだけ");
+  for (const r of rows) {
+    assert.deepEqual(Object.keys(r.payload).sort(), ["id", "room_id", "seq"], "通知は部屋ID・投稿ID・seqだけ");
+    assert.equal(r.private, true);
+    assert.match(r.topic, /^member:/);
+  }
 });
