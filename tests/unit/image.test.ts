@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { checkImage, classifyImageError, IMAGE_MAX_BYTES, imagePath, sniffImage } from "../../lib/image.ts";
+import { checkImage, classifyImageError, downloadImageFresh, IMAGE_CACHE_CONTROL, IMAGE_MAX_BYTES, imagePath, sniffImage, uploadImageNoStore } from "../../lib/image.ts";
 import { fakeGifHead, fakeJpegHead, fakeSvg, fakeWebpHead, makePng } from "../fixtures/fake-image.mjs";
 
 test("画像の種類は、ブラウザの申告ではなく先頭のバイトで判定する（JPEG/PNG/WebPだけ）", () => {
@@ -43,4 +43,22 @@ test("画像取得エラーの分類: 権限なし・無しは取り直さない
   for (const e of [{ status: 500 }, { status: 502 }, { status: 503 }, { status: 429 }, { status: 408 }, {}, null, undefined, new Error("Failed to fetch"), { originalError: new TypeError("net") }]) {
     assert.equal(classifyImageError(e), "retry", JSON.stringify(e) ?? String(e));
   }
+});
+
+test("写真はキャッシュさせない（PR #15 の実クラウドで、無効化の直後も直前に取った同じ URL の写真が取れた）", async () => {
+  const calls: unknown[][] = [];
+  const bucket = {
+    upload: async (...a: unknown[]) => { calls.push(["upload", ...a]); return { error: null }; },
+    download: (...a: unknown[]) => { calls.push(["download", ...a]); return Promise.resolve({ data: null, error: null }); },
+  };
+  const bytes = new Uint8Array([1, 2, 3]).buffer;
+  await uploadImageNoStore(bucket, "r/p/x.png", bytes, "image/png");
+  // Blob（FormData）ではなく本体をそのまま送る: FormData だと cacheControl は「max-age=<秒>」にしかならない
+  assert.deepEqual(calls[0], ["upload", "r/p/x.png", bytes, { contentType: "image/png", upsert: false, headers: { "cache-control": IMAGE_CACHE_CONTROL } }]);
+  assert.match(IMAGE_CACHE_CONTROL, /no-store/);
+  await downloadImageFresh(bucket, "r/p/x.png");
+  await downloadImageFresh(bucket, "r/p/x.png");
+  const [d1, d2] = calls.slice(1) as [string, string, { cacheNonce: string }, { cache: string }][];
+  assert.equal(d1[3].cache, "no-store", "ブラウザのキャッシュも使わない");
+  assert.ok(d1[2].cacheNonce && d1[2].cacheNonce !== d2[2].cacheNonce, "毎回ちがう問い合わせ（すでに max-age=3600 で保存された写真にも効く）");
 });

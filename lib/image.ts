@@ -36,3 +36,25 @@ export function classifyImageError(err: unknown): "denied" | "retry" {
   const s = typeof raw === "string" ? Number(raw) : typeof raw === "number" ? raw : NaN;
   return s === 400 || s === 401 || s === 403 || s === 404 ? "denied" : "retry";
 }
+
+/**
+ * 写真はキャッシュさせない（PR #15 の実クラウドで、無効化・退室の直後も、本人が直前に取った同じ URL の写真が
+ * 最長1時間ほど取り直せた。Storage の権限判定は効いていて、アップロード時の既定 Cache-Control: max-age=3600 の応答が
+ * Supabase 側のキャッシュから返っていたとみられる）。
+ *  - 送るとき: Cache-Control を no-store にして保存する（storage-api は保存した値をそのまま応答に付ける）。
+ *    Blob（FormData）で送ると cacheControl は「max-age=<秒>」の形にしかならないので、本体をそのまま送り、見出しで指定する。
+ *  - 取るとき: 毎回ちがう cacheNonce（storage-js の公式の引数。「キャッシュを無効にするための値」）を付け、
+ *    ブラウザの fetch も no-store にする。すでに max-age=3600 で保存された写真にも効く。
+ */
+export const IMAGE_CACHE_CONTROL = "private, no-store, max-age=0";
+
+type ImageBucket = {
+  upload(path: string, body: ArrayBuffer, opts: { contentType: string; upsert: boolean; headers: Record<string, string> }): PromiseLike<{ error: unknown }>;
+  download(path: string, opts: { cacheNonce: string }, params: { cache: RequestCache }): PromiseLike<{ data: Blob | null; error: unknown }>;
+};
+export function uploadImageNoStore(bucket: ImageBucket, path: string, bytes: ArrayBuffer, mime: ImageMime) {
+  return bucket.upload(path, bytes, { contentType: mime, upsert: false, headers: { "cache-control": IMAGE_CACHE_CONTROL } });
+}
+export function downloadImageFresh(bucket: ImageBucket, path: string) {
+  return bucket.download(path, { cacheNonce: crypto.randomUUID() }, { cache: "no-store" });
+}

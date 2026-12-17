@@ -116,9 +116,14 @@ test("フェーズ3（実Auth・実Realtime・実Storage・実ブラウザ）: �
   await a.page.locator('[data-testid="stamp-love"]').click();
   await b.page.locator('[data-testid="stamp"][aria-label="大好き"]').first().waitFor({ timeout: 15000 });
   // 画像（実Storage。架空のPNG）
+  const imgGet = b.page.waitForResponse((r) => r.url().includes("/storage/v1/object/") && r.request().method() === "GET", { timeout: 20000 });
   await a.page.locator('[data-testid="image-input"]').setInputFiles({ name: "x.png", mimeType: "image/png", buffer: makePng(24, 18) });
   await b.page.waitForSelector('[data-testid="chat-image"]', { timeout: 20000 });
   assert.ok(await b.page.locator('[data-testid="chat-image"]').first().evaluate((i) => i.naturalWidth === 24 && i.naturalHeight === 18));
+  // 写真はキャッシュさせない（PR #15 の実クラウド）: 画面の取得は毎回ちがう問い合わせ（cacheNonce）、応答は no-store（送るときに保存）
+  const ig = await imgGet;
+  assert.match(ig.url(), /[?&]cacheNonce=/, "画面の取得に cacheNonce が付く");
+  assert.match((await ig.allHeaders())["cache-control"] ?? "", /no-store/, "写真の応答が no-store");
   // 送信取消（本文・画像とも）
   await a.page.locator(".bubble", { hasText: `P3既読-${tag}` }).first().click();
   await a.page.locator('[data-testid="act-retract"]').click();

@@ -457,6 +457,7 @@ invite ─▶ preparing ─(bind)─▶ ready ─(activate)─▶ activated ─(
 
 アップロード → `send_image`（オブジェクトの存在・本人の場所・サイズ・MIME を確認して保存）の2段階。`client_message_id` による再送の安全性は本文・スタンプと同じ。
 アップロードだけして送信しなかった画像は、本人にだけ見え、本人が消せる（自動の掃除は今回は作っていない → §13.10）。
+写真はキャッシュさせない: アップロード時に `Cache-Control: private, no-store, max-age=0` を保存し、取得は毎回 `cacheNonce`（一意の問い合わせ文字列）と `cache: "no-store"` で取り直す（`lib/image.ts`）。無効化・退室の直後に、以前取った同じ URL の応答がキャッシュから返るのを防ぐため（`docs/cloud-verification.md` §6）。
 
 ### 13.7 フェーズ1・2から変わる点
 

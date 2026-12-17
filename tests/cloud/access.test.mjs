@@ -10,6 +10,7 @@ import { makeRoom } from "../../scripts/cloud-seed.mjs";
 import { makePng } from "../fixtures/fake-image.mjs";
 import { closeAll, sleep, subscribePrivate, waitUntil } from "../real/helpers.mjs";
 import { SKIP, T, adminClient, anonClient, check, signedIn, writeResults } from "./target.mjs";
+import { downloadImageFresh, uploadImageNoStore } from "../../lib/image.ts";
 import { assertDeliveredOnlyToActive } from "./delivery.mjs";
 
 const BUCKET = "room-images";
@@ -103,15 +104,21 @@ test("有効な2人: 本文の送受信・購読・写真の送信と取得が�
   assert.ok(got, "相手に通知が届く");
   const seen = await b.client.from("messages").select("body").eq("id", m.data.id).single();
   assert.equal(seen.data?.body, "クラウド検証の架空の投稿");
-  const up = await a.client.storage.from(BUCKET).upload(path, new Blob([png], { type: "image/png" }), { contentType: "image/png" });
+  // アプリと同じ送り方（キャッシュさせない。lib/image.ts）
+  const up = await uploadImageNoStore(a.client.storage.from(BUCKET), path, new Uint8Array(png).buffer, "image/png");
   assert.ok(!up.error, `アップロード: ${up.error?.message}`);
   const sent = await rpc(a, "send_image", { p_room_id: room.id, p_client_message_id: randomUUID(), p_path: path });
   assert.ok(!sent.error, sent.error?.message);
   imgMsg = sent.data;
-  const dl = await b.client.storage.from(BUCKET).download(path);
+  const dl = await downloadImageFresh(b.client.storage.from(BUCKET), path);
   assert.ok(!dl.error, `相手の取得: ${dl.error?.message}`);
   assert.deepEqual(Buffer.from(await dl.data.arrayBuffer()), png, "同じバイト列");
-  return { notify_ms: got.at - t0 };
+  // 応答に no-store が付く（途中のキャッシュ・ブラウザに残さない。PR #15 の実クラウドで、既定の max-age=3600 の写真が無効化後も取れた）
+  const raw = await fetch(`${T.url}/storage/v1/object/authenticated/${BUCKET}/${path}`, { headers: { apikey: T.anonKey, Authorization: `Bearer ${b.session.access_token}` }, cache: "no-store" });
+  const cc = raw.headers.get("cache-control") ?? "";
+  assert.equal(raw.status, 200);
+  assert.match(cc, /no-store/, `写真の応答の Cache-Control: ${cc}`);
+  return { notify_ms: got.at - t0, image_cache_control: cc };
 }));
 
 test("署名URL（共有用URL）: 有効メンバーでも発行できない。閲覧用・複数・アップロード用のすべて", opts, () => check("no-signed-urls-for-members", async () => {
@@ -160,7 +167,9 @@ for (const [key, state, label] of [["d", "revoked", "無効化済み"], ["e", "l
     const p = people[key];
     const sub = await subscribePrivate(p.client, `member:${p.participantId}`, { accessToken: p.session.access_token });
     assert.equal(sub.status, "SUBSCRIBED", "無効化前は購読できる");
-    assert.ok(!(await p.client.storage.from(BUCKET).download(path)).error, "無効化前は写真を取れる");
+    // 無効化前に、アプリの取り方と、同じ URL への素の取得の両方で取る（途中にキャッシュがあれば、ここで載る）
+    assert.ok(!(await downloadImageFresh(p.client.storage.from(BUCKET), path)).error, "無効化前は写真を取れる");
+    assert.ok(!(await p.client.storage.from(BUCKET).download(path)).error, "無効化前は同じ URL でも取れる");
     // 同じ投稿が有効メンバーに届くことの見張り役（b の別のログイン。b の既存の購読とは別の接続）
     const watcher = await signedIn(people.b.email, people.b.password);
     let timing;
@@ -168,7 +177,8 @@ for (const [key, state, label] of [["d", "revoked", "無効化済み"], ["e", "l
       const control = await subscribePrivate(watcher.client, `member:${people.b.participantId}`, { accessToken: watcher.session.access_token });
       assert.equal(control.status, "SUBSCRIBED", "有効メンバーの見張りの購読");
       const r = await deactivateMember(admin, p.participantId, { state });
-      assert.ok((await p.client.storage.from(BUCKET).download(path)).error, "取得できない");
+      assert.ok((await downloadImageFresh(p.client.storage.from(BUCKET), path)).error, "取得できない（アプリの取り方: 毎回新しい問い合わせ・no-store）");
+      assert.ok((await p.client.storage.from(BUCKET).download(path)).error, "直前に取った同じ URL でも取得できない（キャッシュから返らない。写真は no-store で保存）");
       await assertNoSignedUrl(p.client, path, label);
       assert.equal(((await p.client.from("messages").select("id").eq("room_id", room.id)).data ?? []).length, 0, "履歴を読めない");
       assert.ok((await rpc(p, "send_message", { p_room_id: room.id, p_client_message_id: randomUUID(), p_body: "送れないはず" })).error, "送信できない");
