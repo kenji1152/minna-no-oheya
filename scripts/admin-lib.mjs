@@ -138,3 +138,33 @@ const pick = (i) => ({ invitationId: i.id, participantId: i.participant_id, stat
 
 import { randomBytes } from "node:crypto";
 const randomPassword = () => randomBytes(18).toString("base64url");
+
+// ---------------------------------------------------------------- フェーズ4B: AI の返信（docs/design.md §15）
+import { createHash } from "node:crypto";
+
+/** AI ごとの返信用トークンを作る。平文は呼び出し側に渡すだけで、DB には SHA-256 のハッシュだけを送る。作り直すと古いトークンは使えない。 */
+export async function setAgentToken(admin, participantId, agentKey, tokenSink) {
+  if (!["lava", "claude"].includes(agentKey)) throw new Error("--agent は lava か claude です");
+  const token = `minna_agent_${randomBytes(32).toString("base64url")}`;
+  const hash = createHash("sha256").update(token, "utf8").digest("hex");
+  must(await admin.rpc("admin_set_agent_token", { p_participant_id: participantId, p_agent_key: agentKey, p_token_hash: `\\x${hash}` }), "トークンの設定");
+  await tokenSink?.({ participantId, agentKey, token });
+  return { participantId, agentKey };
+}
+export async function setAgentEnabled(admin, participantId, enabled) {
+  return must(await admin.rpc("admin_set_agent_enabled", { p_participant_id: participantId, p_enabled: enabled }), "AI のスイッチ");
+}
+export async function setAgentRoom(admin, roomId, enabled) {
+  return must(await admin.rpc("admin_set_agent_room", { p_room_id: roomId, p_enabled: enabled }), "部屋のスイッチ");
+}
+export async function setAgentMemberState(admin, roomId, participantId, state) {
+  return must(await admin.rpc("admin_set_agent_member_state", { p_room_id: roomId, p_participant_id: participantId, p_state: state }), "AI の出入り");
+}
+/** AI の返信の状態（内部ID・状態・件数だけ。本文・トークンは出さない）。 */
+export async function agentStatus(admin, roomId) {
+  const room = must(await admin.from("agent_room_settings").select("enabled").eq("room_id", roomId).maybeSingle(), "部屋のスイッチ");
+  const conns = must(await admin.from("agent_connections").select("participant_id, agent_key, enabled"), "AI の接続");
+  const jobs = must(await admin.from("agent_jobs").select("id, agent_id, message_id, state, attempts, created_at").eq("room_id", roomId).order("created_at"), "ジョブ");
+  const events = must(await admin.from("agent_events").select("at, kind, agent_id, job_id, http_status").or(`room_id.eq.${roomId},room_id.is.null`).order("id", { ascending: false }).limit(50), "記録");
+  return { roomEnabled: !!room?.enabled, connections: conns, jobs, events };
+}

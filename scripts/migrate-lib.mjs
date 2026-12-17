@@ -87,7 +87,7 @@ const DESTRUCTIVE = [
   [/\balter\s+table\b[^;]*\brename\b/, "RENAME（既存の名前の変更。古いアプリが動かなくなる）"],
   [/\balter\s+table\b[^;]*\balter\s+(column\s+)?[a-z_"]+\s+(set\s+data\s+)?type\b/, "列の型の変更（既存データを書き換える）"],
   // スキーマ省略（search_path で public を指す）・引用符つき・ONLY も含めて拾う（Codex 3回目の指摘: update rooms set last_seq = 0 がすり抜けた）
-  [/\bupdate\s+(only\s+)?("?public"?\s*\.\s*)?"?(messages|participants|rooms|room_members|invitations|access_audit|room_read_state|image_purge_queue)"?(\s|$|\*)/, "既存の投稿・参加者・部屋・招待などの書き換え"],
+  [/\bupdate\s+(only\s+)?("?public"?\s*\.\s*)?"?(messages|participants|rooms|room_members|invitations|access_audit|room_read_state|image_purge_queue|agent_room_settings|agent_connections|agent_jobs|agent_events)"?(\s|$|\*)/, "既存の投稿・参加者・部屋・招待などの書き換え"],
   [/\breset\b|\bdb\s+reset\b/, "RESET"],
   [/\bvacuum\s+full\b|\bcluster\b/, "表の作り直し（長時間のロック）"],
 ];
@@ -143,6 +143,7 @@ export const PROBES = {
   "20261217000001": "select to_regclass('public.room_read_state') is not null",
   "20261217000002": "select to_regclass('public.image_purge_queue') is not null",
   "20261217000003": "select to_regprocedure('public.is_signing_operation()') is not null",
+  "20261217000004": "select to_regclass('public.agent_jobs') is not null",
 };
 
 const TRACK_DDL = `
