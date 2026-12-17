@@ -227,6 +227,9 @@ test("画像: 選んだ写真が相手の画面に出る。GIF・SVG・5MB超は
   assert.ok(await b.page.locator('[data-testid="chat-image"]').first().evaluate((i) => i.naturalWidth === 40 && i.naturalHeight === 30), "相手の画面で、画像が実際に表示されている");
   const row = (await db.setup.query("select kind, body, image_path from public.messages where kind='image' order by seq desc limit 1")).rows[0];
   assert.equal(row.body, ""); assert.match(row.image_path, new RegExp(`^${f.roomA}/${f.pA}/`));
+  // キャッシュさせない（PR #15 の実クラウド）: アプリは Cache-Control: no-store で保存する
+  const cc = (await db.setup.query("select metadata->>'cacheControl' as v from storage.objects where name = $1", [row.image_path])).rows[0]?.v;
+  assert.match(cc ?? "", /no-store/, `保存された Cache-Control: ${cc}`);
   // 送れないもの
   for (const [name, mimeType, buffer, re] of [
     ["x.gif", "image/gif", fakeGifHead(), /JPEG・PNG・WebP/],

@@ -151,7 +151,10 @@ test("別部屋の有効メンバー: この部屋の履歴・送信・購読は
   assert.equal((await client.rpc("send_message", { p_room_id: other.room.id, p_client_message_id: randomUUID(), p_body: "自分の部屋" })).error, null);
   // AI（表示専用）: 認証アカウントを持てない（DB制約）。招待関数でも結びつけられない
   const bind = await admin.from("participants").update({ auth_user_id: o.invitationId && (await client.auth.getUser()).data.user.id }).eq("id", R.ai[0].id);
+  // 管理用キーにも参加者の更新権限は無い（20261216000003 は select / insert だけ。42501）。
+  // 権限があっても DB 制約（participants_kind_status。tests/db/send-and-access で確認）で拒否される。
   assert.ok(bind.error, "AIの参加者にAuthユーザーIDは結びつけられない");
+  assert.ok(["42501", "23514"].includes(bind.error.code), `権限か制約で拒否される: ${bind.error.code}`);
   const aiRows = await client.from("participants").select("id, kind, status");
   assert.ok(aiRows.data.every((p) => p.kind === "human" || p.status === "unconnected"));
 });

@@ -73,6 +73,20 @@ npm run admin -- status --room <部屋ID>                         # 内部IDと�
 
 招待先のメールは **架空のアドレス（`example.*` / `.test` / `.invalid`）だけ** 受け付けます。出力は時刻・内部ID・変更種別だけで、メール・パスワードは出しません（新規アカウントの初期パスワードは `.local/test-accounts.txt` にだけ書きます）。
 
+## クラウド検証（フェーズ4A・作業票 #12）
+
+手順の全体は [docs/cloud-verification.md](docs/cloud-verification.md)。値の見本は `.env.cloud.example`（実際の値は `.env.cloud.local`。Git管理外・コミットしない）。
+ホスト版での確認はまだ実施していません（承認済みのクラウド環境が無いため）。
+
+```bash
+npm run cloud:preflight         # 設定の確認（何も変えない）
+npm run db:status               # DB の適用済み・未適用・履歴の指紋（何も変えない）
+npm run db:update -- apply --confirm <ref>   # 追加のマイグレーションだけを順に（リセットしない）
+npm run cloud:seed -- room | people --room <id> | history --room <id>   # 架空の部屋・2人・履歴
+npm run test:cloud              # 検証用プロジェクトに対するアクセス制御の検査（接続先が無ければ skip）
+npm run test:cloud:rehearsal    # 要Docker。同じ手順を隔離ローカルの実Supabase部品で通す（実クラウドの代わりにはならない）
+```
+
 ## バージョン固定の方針
 
 - `package.json` の依存はすべて範囲指定なしの完全一致（`^` `~` なし）。
@@ -102,7 +116,9 @@ supabase/real-stack  実Supabase部品の隔離スタック（Docker。ローカ
 supabase/tests       疑似Supabase（テスト専用）
 scripts/admin*.mjs   管理者専用のCLIとライブラリ（service_role鍵を使う。ローカル専用。ブラウザ・アプリ本体は使わない）
 scripts/real-stack.mjs 隔離スタックの起動・適用・削除
-tests/               unit / db / real（実Supabase部品＋ブラウザ） / proxy のテスト
+scripts/db-update.mjs DB更新（追加だけ・順番どおり・リセットなし）。scripts/migrate-lib.mjs が本体
+scripts/cloud-*.mjs  クラウド検証の事前確認・架空データ作成・リハーサル
+tests/               unit / db / real（実Supabase部品＋ブラウザ） / proxy / cloud（クラウド検証用プロジェクト向け）のテスト
 public/icons         仮アイコン（scripts/make-icons.mjs で生成）
 docs/design.md       設計書
 ```

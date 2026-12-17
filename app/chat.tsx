@@ -6,7 +6,7 @@ import { RoomController, type Outgoing } from "@/lib/room-controller";
 import { dayKeyJst, formatDayJst, formatTimeJst, MAX_BODY, validateBody } from "@/lib/format";
 import { MSG_COLS } from "@/lib/columns";
 import { STAMPS, stampOf } from "@/lib/stamps";
-import { checkImage, classifyImageError, IMAGE_BUCKET, IMAGE_ERROR_TEXT, imagePath, type ImageFetch } from "@/lib/image";
+import { checkImage, classifyImageError, downloadImageFresh, IMAGE_BUCKET, IMAGE_ERROR_TEXT, imagePath, uploadImageNoStore, type ImageFetch } from "@/lib/image";
 import { canRetract, idsToRefresh, mergeQuoteCache, trackInflight, type InflightMap, pickQuoteSource, quotePreview, RETRACTED_TEXT } from "@/lib/quote";
 import { firstUnreadSeq, mergeReads, othersReadSeq, readTarget, showRead } from "@/lib/read-state";
 
@@ -132,7 +132,7 @@ export function Chat(props: {
 
   const downloadImage = useCallback(async (path: string): Promise<ImageFetch> => {
     try {
-      const { data, error } = await supabase.storage.from(IMAGE_BUCKET).download(path);
+      const { data, error } = await downloadImageFresh(supabase.storage.from(IMAGE_BUCKET), path); // キャッシュを使わない（lib/image.ts）
       if (error) return { kind: classifyImageError(error) };
       return data ? { kind: "ok", blob: data } : { kind: "retry" };
     } catch { return { kind: "retry" }; } // fetch自体が投げた＝通信できなかった
@@ -379,7 +379,7 @@ export function Chat(props: {
     setUploading(true);
     try {
       const path = imagePath(room.id, meId, crypto.randomUUID(), chk.ext);
-      const { error } = await supabase.storage.from(IMAGE_BUCKET).upload(path, new Blob([file], { type: chk.mime }), { contentType: chk.mime, upsert: false }) // 申告ではなく中身で判定した種類で送る;
+      const { error } = await uploadImageNoStore(supabase.storage.from(IMAGE_BUCKET), path, await file.arrayBuffer(), chk.mime); // 申告ではなく中身で判定した種類で送る。キャッシュさせない（lib/image.ts）
       if (error) { flashNotice("写真を送れませんでした。通信を確かめてもう一度お試しください"); return; }
       const out: Outgoing = { kind: "image", body: "", imagePath: path, replyToId: replyTo?.id ?? null };
       setReplyTo(null); setStampOpen(false);

@@ -1,4 +1,4 @@
-// 管理者向けCLI（ローカルの検証スタック専用）。使い方は docs/design.md §12.6 と README を参照。
+// 管理者向けCLI（ローカルの検証スタック、または CLOUD_VERIFY_PROJECT_REF で明示したクラウド検証用プロジェクト専用）。使い方は docs/design.md §12.6 と README を参照。
 //   SUPABASE_URL=http://127.0.0.1:54421 SUPABASE_SERVICE_ROLE_KEY=... node scripts/admin.mjs <command> [--option value]
 //   invite       --room <uuid> --handle <id> --name <表示名> --email <架空アドレス> [--ttl-days 7]   （有効化はしない）
 //   activate     --invitation <uuid>
@@ -13,17 +13,18 @@ import { appendFileSync, mkdirSync } from "node:fs";
 import { activateInvitation, cleanupMember, createAdmin, deactivateMember, expireStale, inviteHuman, listState, logLine, reactivateMember, revokeInvitation } from "./admin-lib.mjs";
 
 const [cmd, ...rest] = process.argv.slice(2);
+const ACCOUNTS_FILE = process.env.CLOUD_VERIFY_PROJECT_REF ? ".local/cloud-test-accounts.txt" : ".local/test-accounts.txt";
 const opt = {};
 for (let i = 0; i < rest.length; i++) if (rest[i].startsWith("--")) { const k = rest[i].slice(2); opt[k] = rest[i + 1] && !rest[i + 1].startsWith("--") ? rest[++i] : true; }
 const need = (...ks) => ks.forEach((k) => { if (!opt[k] || opt[k] === true) throw new Error(`--${k} が必要です`); });
 
 try {
-  const admin = createAdmin({ url: process.env.SUPABASE_URL, serviceKey: process.env.SUPABASE_SERVICE_ROLE_KEY });
+  const admin = createAdmin({ url: process.env.SUPABASE_URL || process.env.CLOUD_SUPABASE_URL, serviceKey: process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.CLOUD_SUPABASE_SERVICE_ROLE_KEY, cloudRef: process.env.CLOUD_VERIFY_PROJECT_REF });
   if (cmd === "invite") {
     need("room", "handle", "name", "email");
     const r = await inviteHuman(admin, { roomId: opt.room, handle: opt.handle, displayName: opt.name, email: opt.email, ttlDays: Number(opt["ttl-days"] ?? 7) }, ({ handle, email, password }) => {
       mkdirSync(".local", { recursive: true });
-      appendFileSync(".local/test-accounts.txt", `${handle}\t${email}\t${password}\n`, { mode: 0o600 });
+      appendFileSync(ACCOUNTS_FILE, `${handle}\t${email}\t${password}\n`, { mode: 0o600 });
     });
     console.log(logLine(r.created ? "invite_prepared+auth_bound" : "invite_unchanged", { invitation: r.invitationId, participant: r.participantId, state: r.state }));
   } else if (cmd === "activate") {

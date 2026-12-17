@@ -139,14 +139,16 @@ export async function startSimBackend({ db, users, secret = crypto.randomBytes(3
         try {
           if (req.method === "POST") {
             const buf = await readBodyBuf(req);
-            const part = parseMultipartFile(buf, req.headers["content-type"] ?? "");
+            // 本物の storage-api と同じく、multipart でなければ本体そのものと Content-Type・Cache-Control の見出しを使う
+            const ct = req.headers["content-type"] ?? "";
+            const part = /^multipart\/form-data/i.test(ct) ? parseMultipartFile(buf, ct) : { type: ct.split(";")[0].trim(), data: buf, cacheControl: req.headers["cache-control"] };
             if (!part) return send(res, 400, { statusCode: "400", error: "Bad Request", message: "no file" });
             const b = (await client.query("select file_size_limit, allowed_mime_types from storage.buckets where id=$1", [bucket])).rows[0];
             if (!b) return send(res, 404, { statusCode: "404", error: "Bucket not found", message: "Bucket not found" });
             if (b.file_size_limit && part.data.length > Number(b.file_size_limit)) return send(res, 413, { statusCode: "413", error: "Payload too large", message: "The object exceeded the maximum allowed size" });
             if (b.allowed_mime_types && !b.allowed_mime_types.includes(part.type)) return send(res, 415, { statusCode: "415", error: "invalid_mime_type", message: `mime type ${part.type} is not supported` });
             try {
-              await as((c) => c.query("insert into storage.objects (bucket_id, name, metadata) values ($1,$2,$3)", [bucket, name, JSON.stringify({ size: part.data.length, mimetype: part.type })]));
+              await as((c) => c.query("insert into storage.objects (bucket_id, name, metadata) values ($1,$2,$3)", [bucket, name, JSON.stringify({ size: part.data.length, mimetype: part.type, cacheControl: part.cacheControl ?? "no-cache" })]));
             } catch (e) { return send(res, 403, { statusCode: "403", error: "Unauthorized", message: e.message }); }
             files.set(`${bucket}/${name}`, part.data);
             return send(res, 200, { Id: crypto.randomUUID(), Key: `${bucket}/${name}` });
@@ -155,7 +157,7 @@ export async function startSimBackend({ db, users, secret = crypto.randomBytes(3
             const rows = await as((c) => c.query("select metadata from storage.objects where bucket_id=$1 and name=$2", [bucket, name]).then((r) => r.rows));
             const data = files.get(`${bucket}/${name}`);
             if (!rows.length || !data) return send(res, 400, { statusCode: "404", error: "not_found", message: "Object not found" });
-            res.writeHead(200, { "content-type": rows[0].metadata.mimetype, ...cors }); return res.end(data);
+            res.writeHead(200, { "content-type": rows[0].metadata.mimetype, "cache-control": rows[0].metadata.cacheControl ?? "no-cache", ...cors }); return res.end(data);
           }
           if (req.method === "DELETE" && !name) {
             const { prefixes = [] } = JSON.parse((await readBody(req)) || "{}");
