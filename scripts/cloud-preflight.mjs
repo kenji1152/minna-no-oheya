@@ -4,14 +4,18 @@
 // 確かめること:
 //  1. 値の形: 公開用の値に管理用の鍵が混ざっていない／URLが CLOUD_VERIFY_PROJECT_REF のプロジェクトと一致
 //  2. Auth: 公開登録・匿名ログインが閉じている（公開用キーで読める設定）
-//  3. Storage: room-images が非公開で、上限・種類が想定どおり（管理用の鍵があれば）
+//  2'. 鍵が本当に有効か（形だけでなく、公開用キーは Auth の設定、管理用キーは Auth の管理APIを実際に読んで確かめる）
+//  3. Storage: room-images が非公開で、上限・種類が想定どおり（管理用の鍵が有効なときだけ。無効なら「確認できない」NG）
 //  4. DB: 適用済み・未適用の版（CLOUD_DATABASE_URL があれば）。storage.operation 関数の有無（署名URL拒否の前提の手がかり。実際の拒否は test:cloud で確かめる）
+//     各ロール（service_role / authenticated / anon）の表の実効権限。ホスト版の既定権限では読み書きが付かないため（PR #15）
+//     接続エラーの表示では、接続文字列のユーザー名・パスワード・ホストを伏せる
 //  5. --build: .next/ に管理用の鍵・DB接続文字列が入っていない
 // 出力に URL・鍵・接続文字列は出さない。
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { createClient } from "@supabase/supabase-js";
 import { PROJECT_REF } from "./admin-lib.mjs";
+import { connectionStringProblems, redactDbError } from "./cloud-env.mjs";
 
 const results = [];
 const ok = (name, pass, detail = "") => { results.push({ name, pass }); console.log(`${pass === true ? "OK  " : pass === null ? "SKIP" : "NG  "} ${name}${detail ? ` — ${detail}` : ""}`); };
@@ -42,6 +46,78 @@ export function bucketChecks(b, { beforeUpdate = false } = {}) {
   ];
 }
 
+/** 公開バケットの確認。一覧を読めなかった（鍵が無効など）ときは「無い」と見なさず NG にする。 */
+export function publicBucketCheck(res) {
+  if (res?.error || !Array.isArray(res?.data)) return { name: "Storage: 公開バケットが無い", pass: false, detail: `一覧を読めなかった${res?.error?.message ? `（${res.error.message}）` : ""}` };
+  const pub = res.data.filter((x) => x.public).length;
+  return { name: "Storage: 公開バケットが無い", pass: pub === 0, detail: pub ? `公開: ${pub}件` : "" };
+}
+
+/** 管理用キーが実際に有効か（Auth の管理APIで1件だけ読む。値は表示しない）。 */
+export async function serviceKeyCheck(admin) {
+  try {
+    const r = await admin.auth.admin.listUsers({ page: 1, perPage: 1 });
+    return { name: "管理用キーが有効（Auth の管理APIを読めた）", pass: !r.error, detail: r.error ? `${r.error.status ?? ""} ${r.error.message ?? ""}`.trim() : "" };
+  } catch (e) { return { name: "管理用キーが有効（Auth の管理APIを読めた）", pass: false, detail: e.message }; }
+}
+
+/**
+ * 各ロールの表の実効権限（マイグレーションが作る表だけ。人が管理画面で作った表は見ない）。
+ * since: その権限を付けるマイグレーションの版。まだ適用していなければ「DB更新で付く」として SKIP にする。
+ */
+const T = { r1: "20261215000001", r2: "20261216000002", g: "20261216000003", p3a: "20261217000001", p3b: "20261217000002" };
+export const MANAGED_TABLES = { participants: T.r1, rooms: T.r1, room_members: T.r1, messages: T.r1, invitations: "20261216000001", access_audit: "20261216000001", room_author_profiles: T.r2, room_read_state: T.p3a, image_purge_queue: T.p3b };
+export const REQUIRED_PRIVILEGES = [
+  // 管理スクリプト・検証テスト（scripts/admin-lib.mjs・cloud-seed.mjs）
+  ["service_role", "rooms", "SELECT", T.g], ["service_role", "rooms", "INSERT", T.g],
+  ["service_role", "participants", "SELECT", T.g], ["service_role", "participants", "INSERT", T.g],
+  ["service_role", "room_members", "SELECT", T.g], ["service_role", "room_members", "INSERT", T.g],
+  ["service_role", "invitations", "SELECT", T.g], ["service_role", "messages", "SELECT", T.g],
+  // アプリ（ログイン中の人。行は RLS で絞る。participants は列単位）
+  ["authenticated", "rooms", "SELECT", T.r1], ["authenticated", "room_members", "SELECT", T.r1], ["authenticated", "messages", "SELECT", T.r1],
+  ["authenticated", "participants", "SELECT", T.r1], ["authenticated", "room_author_profiles", "SELECT", T.r2],
+  ["authenticated", "room_read_state", "SELECT", T.p3a], ["authenticated", "image_purge_queue", "SELECT", T.p3b],
+];
+// 付いていてはいけない権限（書き換えは関数経由だけ）
+export const FORBIDDEN_PRIVILEGES = [
+  ...Object.keys(MANAGED_TABLES).flatMap((t) => ["SELECT", "INSERT", "UPDATE", "DELETE"].map((p) => ["anon", t, p])),
+  ...Object.keys(MANAGED_TABLES).flatMap((t) => ["INSERT", "UPDATE", "DELETE"].map((p) => ["authenticated", t, p])),
+  ...Object.keys(MANAGED_TABLES).flatMap((t) => ["UPDATE", "DELETE"].map((p) => ["service_role", t, p])),
+];
+
+/** DB から実効権限を読む（SELECT は列単位の権限も含めて見る）。表がまだ無ければ exists=false。 */
+export async function readPrivileges(client) {
+  const items = [...REQUIRED_PRIVILEGES.map(([r, t, p]) => [r, t, p]), ...FORBIDDEN_PRIVILEGES];
+  const out = [];
+  for (const [role, table, priv] of items) {
+    const q = await client.query(`select to_regclass($2) is not null as e,
+      case when to_regclass($2) is null or not exists (select 1 from pg_roles where rolname = $1) then null
+           when $3 = 'SELECT' then has_any_column_privilege($1, $2, 'SELECT')
+           else has_table_privilege($1, $2, $3) end as h`, [role, `public.${table}`, priv]);
+    out.push({ role, table, priv, exists: q.rows[0].e, has: q.rows[0].h });
+  }
+  return out;
+}
+
+/** 実効権限の判定（純粋関数）。applied: 適用済みの版。 */
+export function privilegeChecks(rows, applied = []) {
+  const has = (r, t, p) => rows.find((x) => x.role === r && x.table === t && x.priv === p);
+  const res = [];
+  for (const [role, label] of [["service_role", "管理用キー（service_role）"], ["authenticated", "ログイン中の人（authenticated）"]]) {
+    const need = REQUIRED_PRIVILEGES.filter(([r]) => r === role);
+    const missing = need.filter(([r, t, p]) => { const x = has(r, t, p); return x && x.exists && x.has !== true; });
+    const pendingOnly = missing.every(([, , , since]) => !applied.includes(since));
+    const notYet = need.filter(([r, t, p]) => !has(r, t, p)?.exists).length;
+    if (!missing.length) res.push({ name: `DB: ${label}に必要な表の権限がある`, pass: true, detail: notYet ? `まだ無い表 ${notYet}件はDB更新の後に確認` : "" });
+    else res.push({ name: `DB: ${label}に必要な表の権限がある`, pass: pendingOnly ? null : false, detail: `${pendingOnly ? "DB更新（未適用の版）で付く: " : "足りない: "}${missing.map(([, t, p]) => `${t}:${p}`).join(" ")}` });
+  }
+  for (const [role, label] of [["anon", "未ログイン（anon）は表を読み書きできない"], ["authenticated", "ログイン中の人は表を直接書き換えられない（関数経由だけ）"], ["service_role", "管理用キーも表を直接更新・削除できない（関数経由だけ）"]]) {
+    const bad = FORBIDDEN_PRIVILEGES.filter(([r]) => r === role).filter(([r, t, p]) => has(r, t, p)?.has === true);
+    res.push({ name: `DB: ${label}`, pass: bad.length === 0, detail: bad.map(([, t, p]) => `${t}:${p}`).join(" ") });
+  }
+  return res;
+}
+
 if (import.meta.url === `file://${process.argv[1]}`) {
   const beforeUpdate = process.argv.includes("--before-update");
   if (beforeUpdate) console.log("段階: DB更新の前（マイグレーションが作るものは、無くても SKIP）");
@@ -59,7 +135,9 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const anon = env.CLOUD_SUPABASE_ANON_KEY ?? env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
   if (url && anon) {
     try {
-      const s = await fetch(`${url}/auth/v1/settings`, { headers: { apikey: anon } }).then((r) => r.json());
+      const r = await fetch(`${url}/auth/v1/settings`, { headers: { apikey: anon } });
+      ok("公開用キーが有効（Auth の設定を読めた）", r.status === 200, r.status === 200 ? "" : `HTTP ${r.status}`);
+      const s = r.status === 200 ? await r.json() : {};
       ok("Auth: 公開登録が無効（Allow new users to sign up = off）", s.disable_signup === true);
       ok("Auth: 匿名ログインが無効", s.external?.anonymous_users !== true);
       ok("Auth: 電話番号ログインが無効", s.external?.phone !== true);
@@ -68,15 +146,21 @@ if (import.meta.url === `file://${process.argv[1]}`) {
 
   if (url && env.CLOUD_SUPABASE_SERVICE_ROLE_KEY && expectUrl && url.replace(/\/$/, "") === expectUrl) {
     const admin = createClient(url, env.CLOUD_SUPABASE_SERVICE_ROLE_KEY, { auth: { persistSession: false, autoRefreshToken: false } });
-    const b = await admin.storage.getBucket("room-images");
-    for (const r of bucketChecks(b, { beforeUpdate })) ok(r.name, r.pass, r.detail);
-    const pub = (await admin.storage.listBuckets()).data?.filter((x) => x.public).map((x) => x.id) ?? [];
-    ok("Storage: 公開バケットが無い", pub.length === 0, pub.length ? `公開: ${pub.length}件` : "");
+    const kc = await serviceKeyCheck(admin);
+    ok(kc.name, kc.pass, kc.detail);
+    if (kc.pass) {
+      const b = await admin.storage.getBucket("room-images");
+      for (const r of bucketChecks(b, { beforeUpdate })) ok(r.name, r.pass, r.detail);
+      const pb = publicBucketCheck(await admin.storage.listBuckets());
+      ok(pb.name, pb.pass, pb.detail);
+    } else ok("Storage の設定を確認できた（管理用キーが無効のため確認できない）", false);
   } else ok("Storage の設定（検証用プロジェクトの管理用キーが必要）", null);
 
   if (env.CLOUD_DATABASE_URL) {
     const { default: pg } = await import("pg");
     const { listLocalMigrations, plan, readApplied, rejectUnsupported, targetName } = await import("./migrate-lib.mjs");
+    const shape = connectionStringProblems(env.CLOUD_DATABASE_URL);
+    ok("CLOUD_DATABASE_URL の形（区切りは半角の : と @）", shape.length === 0, shape.join(" / "));
     try {
       rejectUnsupported(env.CLOUD_DATABASE_URL);
       ok("CLOUD_DATABASE_URL が検証用プロジェクト", targetName(env.CLOUD_DATABASE_URL) === ref);
@@ -91,8 +175,9 @@ if (import.meta.url === `file://${process.argv[1]}`) {
         ok("DB: 接続ロール", ver.u === "postgres" || ver.u.startsWith("postgres"), `role=${ver.u} server=${ver.v}`);
         const rls = (await c.query("select count(*)::int n from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public' and c.relkind = 'r' and not c.relrowsecurity")).rows[0].n; // 表がまだ無い（DB更新の前）なら 0 件で通る
         ok("DB: public の全テーブルで RLS が有効", rls === 0, rls ? `${rls}件が無効` : "");
+        for (const r of privilegeChecks(await readPrivileges(c), p.applied)) ok(r.name, r.pass, r.detail);
       } finally { await c.end(); }
-    } catch (e) { ok("DB に接続できた", false, e.message); }
+    } catch (e) { ok("DB に接続できた", false, redactDbError(e.message, env.CLOUD_DATABASE_URL)); }
   } else ok("DB の確認（CLOUD_DATABASE_URL が必要）", null);
 
   if (process.argv.includes("--build")) {

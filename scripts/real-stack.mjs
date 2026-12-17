@@ -2,7 +2,7 @@
 //   node scripts/real-stack.mjs up        起動して待つ（鍵は実行ごとに乱数。.local/real-stack/ に権限600で保存）
 //   node scripts/real-stack.mjs migrate [版]  supabase/migrations を（その版まで）流す（up直後に1回。記録は残さない）
 //   node scripts/real-stack.mjs down      停止して、データ（ボリューム）ごと削除
-//   node scripts/real-stack.mjs test      up → migrate → tests/real を実行 → 必ず down
+//   node scripts/real-stack.mjs test      up → ホスト版と同じ既定権限 → postgres で migrate → tests/real を実行 → 必ず down
 // 外部のSupabase・メール・課金サービスには一切接続しない。公開ポートは 127.0.0.1 のみ。
 import { spawnSync } from "node:child_process";
 import { createHmac, randomBytes } from "node:crypto";
@@ -117,6 +117,26 @@ export function migrate(through, user = "supabase_admin") {
   }
 }
 
+/**
+ * ホスト版 Supabase（新しいプロジェクト）の既定権限を、隔離ローカルで再現する（実クラウドで見つかった差: PR #15）。
+ * ホスト版では postgres ロールが public に作る表・シーケンス・関数に、anon / authenticated / service_role への
+ * 読み書き・実行の既定権限が付かない（表は REFERENCES / TRIGGER / TRUNCATE だけ。シーケンス・関数は postgres だけ）。
+ * ローカルの supabase_admin の既定権限（全部付与）に頼ったマイグレーションは、ここで流すと権限不足で止まる。
+ * この後のマイグレーションは postgres（superuser ではない）で流すこと。
+ */
+export const hostedDefaultAclSql = (role = "postgres") => `
+alter default privileges for role ${role} in schema public revoke all on tables from anon, authenticated, service_role;
+alter default privileges for role ${role} in schema public grant references, trigger, truncate on tables to anon, authenticated, service_role;
+alter default privileges for role ${role} in schema public revoke all on sequences from anon, authenticated, service_role;
+alter default privileges for role ${role} in schema public revoke all on functions from anon, authenticated, service_role;
+alter default privileges for role ${role} revoke execute on functions from public;
+`;
+export function hostedDefaults() {
+  const r = psql(hostedDefaultAclSql("postgres"));
+  if (r.status !== 0) throw new Error(`ホスト版の既定権限の再現に失敗:\n${r.stderr}`);
+  console.log("ホスト版と同じ既定権限にしました（postgres が作る表・シーケンス・関数）");
+}
+
 export function down() {
   if (!existsSync(ENV_FILE)) return;
   compose(["down", "-v", "--remove-orphans", "-t", "3"], { inherit: true });
@@ -132,7 +152,9 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       let code = 1;
       try {
         await up();
-        migrate();
+        // ホスト版と同じ条件: 既定権限をそろえ、postgres（superuser ではない）で流す
+        hostedDefaults();
+        migrate(undefined, "postgres");
         const t = spawnSync(process.execPath, ["--test", "--test-concurrency=1", ...(process.argv.slice(3).length ? process.argv.slice(3) : ["tests/real/*.test.mjs"])], { cwd: ROOT, stdio: "inherit", env: { ...process.env, REAL_STACK: "1" } });
         code = t.status ?? 1;
       } finally { down(); }

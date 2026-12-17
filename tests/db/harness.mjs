@@ -4,6 +4,7 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import pg from "pg";
+import { hostedDefaultAclSql } from "../../scripts/real-stack.mjs";
 
 const ADMIN_URL = process.env.TEST_DATABASE_URL ?? "postgresql://root@localhost/postgres?host=/var/run/postgresql";
 const ROOT = new URL("../../supabase/", import.meta.url);
@@ -29,6 +30,10 @@ export async function createTestDb({ migrateThrough } = {}) {
     .replace(/^create role (\w+)(.*);$/gm, (_m, r, rest) =>
       `do $$ begin if not exists (select 1 from pg_roles where rolname='${r}') then create role ${r}${rest}; end if; end $$;`);
   await setup.query(shim);
+  // 疑似Supabase は古いローカルの既定（全部付与）を作るので、ホスト版 Supabase（新しいプロジェクト）の既定権限に置き換える（このDBだけ）。
+  // 表は anon / authenticated / service_role に読み書きなし、シーケンス・関数は所有者だけ。
+  // マイグレーションが既定権限に頼っていれば、ここで権限不足として現れる（PR #15 の実クラウドで見つかった差）。
+  await setup.query(hostedDefaultAclSql((await setup.query("select current_user as u")).rows[0].u));
   const migrations = readdirSync(new URL("migrations/", ROOT)).filter((f) => f.endsWith(".sql")).sort()
     .filter((f) => migrateThrough === undefined || (migrateThrough !== null && f.slice(0, 14) <= migrateThrough));
   for (const f of migrations) await setup.query(readFileSync(new URL(`migrations/${f}`, ROOT), "utf8"));

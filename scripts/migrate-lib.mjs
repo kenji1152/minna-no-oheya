@@ -138,6 +138,8 @@ export const PROBES = {
   "20261215000001": "select to_regclass('public.messages') is not null and to_regprocedure('public.whoami()') is not null",
   "20261216000001": "select to_regclass('public.invitations') is not null",
   "20261216000002": "select to_regclass('public.room_author_profiles') is not null",
+  // 管理用キーの表の権限（ホスト版の既定権限では付かない。supabase_admin が作ったローカルDBでは既定で付いているので「ある」になる）
+  "20261216000003": "select case when to_regclass('public.invitations') is null then false else has_table_privilege('service_role', 'public.rooms', 'INSERT') and has_table_privilege('service_role', 'public.invitations', 'SELECT') end",
   "20261217000001": "select to_regclass('public.room_read_state') is not null",
   "20261217000002": "select to_regclass('public.image_purge_queue') is not null",
   "20261217000003": "select to_regprocedure('public.is_signing_operation()') is not null",

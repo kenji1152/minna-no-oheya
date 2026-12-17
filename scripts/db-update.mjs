@@ -7,6 +7,7 @@
 // TLS: Supabaseの証明書（ダッシュボードの Database Settings → SSL Configuration で入手）を PGSSLROOTCERT=<ファイル> で渡すと検証する。
 import { readFileSync } from "node:fs";
 import pg from "pg";
+import { redactDbError } from "./cloud-env.mjs";
 import { applyPending, baseline, consistentSnapshot, historyKept, listLocalMigrations, plan, readApplied, rejectUnsupported, targetName } from "./migrate-lib.mjs";
 
 const [cmd, ...rest] = process.argv.slice(2);
@@ -69,6 +70,6 @@ try {
     }
   } finally { await client.end(); }
 } catch (e) {
-  console.error(`中止: ${e.message}`);
+  console.error(`中止: ${redactDbError(e.message, process.env.DATABASE_URL || process.env.CLOUD_DATABASE_URL)}`);
   process.exitCode = 1;
 }

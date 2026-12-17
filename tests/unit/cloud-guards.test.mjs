@@ -2,7 +2,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { localOnlyEnv, presentCloudKeys } from "../../scripts/cloud-env.mjs";
+import { connectionStringProblems, localOnlyEnv, presentCloudKeys, redactDbError } from "../../scripts/cloud-env.mjs";
+import { publicBucketCheck, serviceKeyCheck } from "../../scripts/cloud-preflight.mjs";
 import { target } from "../cloud/target.mjs";
 import { assertDeliveredOnlyToActive } from "../cloud/delivery.mjs";
 
@@ -73,4 +74,44 @@ test("Codex 2回目の指摘: 新しいプロジェクトの DB 更新前は roo
   assert.ok(bucketChecks(good).every((r) => r.pass === true));
   const pub = { data: { ...good.data, public: true } };
   assert.ok(bucketChecks(pub, { beforeUpdate: true }).some((r) => r.pass === false), "公開になっていれば、どちらの段階でも NG");
+});
+
+// ---- PR #15 の実クラウドで見つかった、事前確認の見落とし ----
+
+test("事前確認: 一覧を読めない（管理用キーが無効など）ときは「公開バケットが無い」を OK にしない", () => {
+  assert.equal(publicBucketCheck({ data: null, error: { message: "Invalid Compact JWS" } }).pass, false, "失敗する例（以前は data が無いと0件扱いで OK だった）");
+  assert.equal(publicBucketCheck({ data: undefined }).pass, false);
+  assert.equal(publicBucketCheck({ data: [] }).pass, true);
+  assert.equal(publicBucketCheck({ data: [{ id: "x", public: true }, { id: "y", public: false }] }).pass, false);
+});
+
+test("事前確認: 管理用キーは形ではなく、Auth の管理APIを実際に読めるかで確かめる", async () => {
+  const fake = (res) => ({ auth: { admin: { listUsers: async () => res } } });
+  assert.equal((await serviceKeyCheck(fake({ data: { users: [] }, error: null }))).pass, true);
+  const bad = await serviceKeyCheck(fake({ data: null, error: { status: 401, message: "Invalid API key" } }));
+  assert.equal(bad.pass, false);
+  assert.match(bad.detail, /401/);
+  assert.equal((await serviceKeyCheck({ auth: { admin: { listUsers: async () => { throw new Error("fetch failed"); } } } })).pass, false);
+});
+
+test("DB接続エラーの表示: 区切りが全角「：」でパスワードがユーザー名に入り込んでも、ユーザー名・パスワード・ホストを出さない", () => {
+  const pw = "Fict10nal-Pw!";
+  const cs = `postgresql://postgres.abcdefghijklmnopqrst：${pw}@aws-0-ap-northeast-1.pooler.supabase.com:5432/postgres`;
+  const msgs = [
+    `password authentication failed for user "postgres.abcdefghijklmnopqrst：${pw}"`,
+    `getaddrinfo ENOTFOUND aws-0-ap-northeast-1.pooler.supabase.com`,
+    `connect failed: ${cs}`,
+  ];
+  for (const m of msgs) {
+    const out = redactDbError(m, cs);
+    assert.ok(!out.includes(pw) && !out.includes("abcdefghijklmnopqrst") && !out.includes("pooler.supabase.com"), out);
+  }
+  assert.match(redactDbError(msgs[0], cs), /user "<伏せた値>"/);
+  assert.equal(connectionStringProblems(cs).length, 1, "全角の区切りを形の問題として知らせる");
+  // 正しい形では、ふつうのユーザー名はそのまま（原因が分かるように）。パスワード・ホストは伏せる
+  const good = "postgresql://postgres:Fict10nal-Pw@db.abcdefghijklmnopqrst.supabase.co:5432/postgres";
+  assert.equal(redactDbError('password authentication failed for user "postgres"', good), 'password authentication failed for user "postgres"');
+  assert.ok(!redactDbError("bad Fict10nal-Pw at db.abcdefghijklmnopqrst.supabase.co", good).match(/Fict10nal|abcdefghij/));
+  assert.deepEqual(connectionStringProblems(good), []);
+  assert.equal(redactDbError("timeout", ""), "timeout");
 });

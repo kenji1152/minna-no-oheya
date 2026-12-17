@@ -76,15 +76,20 @@
 - 流す前の検査では、既存の表（投稿・参加者・部屋・招待など）への `update` を、スキーマ省略・引用符付き・`ONLY` 付きの形でも止める（新しい列の初期値は新しい表か既定値で入れる）
 - `DO` の中の `execute` は式全体を確かめる。`execute '<1文のリテラル>';` か `execute format('<1文のリテラル>', 変数…);` だけで、連結（`||`）・変数だけの実行・複数文は拒否
 - `--confirm <接続先名>` が無いと流さない。接続先名は `db:status` が表示する（Supabase はプロジェクト ref）
+- **権限は既定権限に頼らず、マイグレーションで明示する**。ホスト版の新しいプロジェクトでは、`postgres` が `public` に作る表に `anon`・`authenticated`・`service_role` の読み書きの既定権限が付かない（表は REFERENCES・TRIGGER・TRUNCATE だけ、シーケンス・関数は `postgres` だけ）。隔離ローカルの `supabase_admin` の既定（全部付与）とは違う。実クラウドで、管理用キーでの架空の部屋の作成が `permission denied for table rooms` で止まったため、`20261216000003_api_role_grants.sql` で管理用キーに必要な分だけ（部屋・参加者・メンバーの参照と追加、招待・投稿の参照。更新・削除は付けない）を付けた。`authenticated`・`anon` は各マイグレーションの明示の `grant` だけで決まる。テスト（`test:db`・`test:real`・リハーサル）は、このホスト版の既定権限を再現した上で、`postgres` で流して確かめる
 - 接続ロールは `postgres`（Session pooler なら `postgres.<ref>`）。**最初から最後まで同じロールで流す**（リハーサルで、`supabase_admin` が作った表を `postgres` で変更しようとして `must be owner of table messages` で止まることを確認した。この場合も1本目で巻き戻って止まり、履歴は変わらなかった）
 
 ### 4.1 条件3の検証（新しい検証用プロジェクトに、フェーズ2相当の架空履歴を作ってから更新する）
 
+すでにフェーズ2まで適用済み（`applied` が 20261216000002 まで）なら、`--through 20261216000003` の行から続ける。
+
 ```bash
 cp .env.cloud.example .env.cloud.local && chmod 600 .env.cloud.local   # 値はケンジが入力
-npm run cloud:preflight -- --before-update                 # 何も変えない。NG が無いこと（room-images はDB更新で作るので、ここでは SKIP）
+npm run cloud:preflight -- --before-update                 # 何も変えない。NG が無いこと（room-images・管理用キーの表の権限はDB更新で付くので、ここでは SKIP）
 npm run db:status                                          # target=<ref>、applied=(なし) を確認
 npm run db:update -- apply --confirm <ref> --through 20261216000002   # フェーズ2まで
+npm run db:update -- apply --confirm <ref> --through 20261216000003   # 管理用キーの表の権限（ホスト版の既定では付かない。これが無いと次の cloud:seed が permission denied で止まる）
+npm run cloud:preflight -- --before-update                 # 「管理用キー（service_role）に必要な表の権限がある」が OK になったこと
 npm run cloud:seed -- room                                 # 架空の部屋（表示用AI2名は「未接続」）。出た部屋IDを控える
 npm run cloud:seed -- people --room <部屋ID>               # 架空の2人を招待→有効化（初期パスワードは .local/cloud-test-accounts.txt・600）
 npm run cloud:seed -- history --room <部屋ID> --count 12   # 架空の履歴（本人のログインで送信）
@@ -93,7 +98,7 @@ npm run db:status                                          # 更新前の指紋�
 npm run db:update -- apply --confirm <ref>                 # 残りのマイグレーションを順に。最後に unchanged=true（開始時にあった投稿・参加者が同じで、採番カウンタが減っていない。更新中の通常の投稿は new_messages_during_update に数える）
 npm run cloud:seed -- history --room <部屋ID> --count 2    # 新しい投稿の seq が 13, 14 と続くこと
 npm run db:update -- apply --confirm <ref>                 # 二度目は「未適用はありません」
-npm run cloud:preflight                                    # 更新後: room-images が非公開・上限どおり（無ければ NG）、RLS 全有効
+npm run cloud:preflight                                    # 更新後: room-images が非公開・上限どおり（無ければ NG）、RLS 全有効、各ロールの表の権限（必要な分があり、余計な書き込み権限が無い）
 ```
 
 ### 4.2 記録の無い既存のフェーズ2隔離DBを更新する場合
@@ -112,7 +117,7 @@ DATABASE_URL=<そのDB> node scripts/db-update.mjs apply --confirm <接続先名
 
 1. DB を先に更新する（フェーズ3の追加は「追加だけ」なので、更新前のアプリもそのまま動く）
    - 更新前のアプリは止めなくてよい。更新中に誰かが投稿・既読を付けても、正常な追加マイグレーションは巻き戻らない（1本ごとの比較は同じスナップショットの中、処理全体の比較は開始時にあった行だけ。開始時と終了時の指紋も、それぞれ読み取り専用の1つのスナップショットで取る）
-2. その後でアプリ（このPRのコミット）をホストにデプロイする。このコミットのアプリは、6本すべてが適用済みであることが前提
+2. その後でアプリ（このPRのコミット）をホストにデプロイする。このコミットのアプリは、7本すべて（`20261216000003` の管理用キーの表の権限を含む）が適用済みであることが前提
 
 ## 5. 停止・戻し方
 
@@ -165,7 +170,7 @@ npm run test:cloud:rehearsal   # 要 Docker。隔離ローカルの実Supabase�
 
 クラウドの接続設定（`CLOUD_*`・`DATABASE_URL` 等）がシェルに残っていても、子プロセスには渡さない（`tests/cloud` は実クラウドと隔離ローカルの両方が指定されると実行しない）。
 
-起動 → フェーズ2までを `postgres` ロールで適用（記録なし）→ 架空の部屋・2人・12件の履歴 → `db-update` で status・baseline・apply → 履歴が同じ・新しい投稿が 13, 14 と続く → 二度目は何もしない → `tests/cloud` の7項目。
+起動 → ホスト版と同じ既定権限にする → フェーズ2までを `postgres` ロールで適用（記録なし）→ `db-update` で status・baseline → この時点では管理用キーで部屋を作れないこと（実クラウドの失敗の再現）→ `20261216000003` まで apply → 架空の部屋・2人・12件の履歴 → 残りを apply → 事前確認と同じ権限の判定 → 履歴が同じ・新しい投稿が 13, 14 と続く → 二度目は何もしない → `tests/cloud` の7項目。
 
 ## 7. iPhone 実機の確認（条件1）
 
@@ -188,6 +193,8 @@ npm run test:cloud:rehearsal   # 要 Docker。隔離ローカルの実Supabase�
 ## 9. 未確認（このPRの時点）
 
 - ホスト版 Supabase に対する §4・§6 の実行すべて（承認済みのクラウド環境が無いため未実施）
+- ホスト版で `20261216000003` を適用した後に、`cloud:seed`（部屋・2人・履歴）と管理用スクリプトが権限不足なく動くこと（隔離ローカルではホスト版と同じ既定権限を再現して確かめた。ホスト版の既定権限の内容は、実クラウドでの観察を元に再現したもの）
+- 改善した `cloud:preflight`（鍵が実際に有効か・各ロールの表の実効権限・接続エラーの伏せ字）をホスト版に対して実行した結果
 - ホスト版 Storage での署名URL拒否（`storage.operation`）の有効性
 - ホスト版で `postgres` ロールが `storage.objects` のポリシー作成・`storage.buckets` への追加・`realtime.messages` のポリシー作成をできること（隔離ローカルの `supabase/postgres:15.8.1.060` の `postgres` ロールではできた）
 - HTTPS ホストでのビルド・実行（ホスト未決定）。ホスト側の閲覧保護とホーム画面アプリの相性
