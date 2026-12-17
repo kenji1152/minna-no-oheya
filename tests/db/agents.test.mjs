@@ -212,3 +212,39 @@ test("権限: anon は返信の入口だけ。表は読めず、取り出し・�
   // 人を AI として登録することはできない
   await assert.rejects(svc("select public.admin_set_agent_token($1,'lava',$2)", [f.pA, hashHex("y".repeat(40))]), /not an agent/);
 });
+
+test("並行: 返信が部屋のロックを待つ間に元の投稿の取消が先にコミットされたら、返信は保存されず「取消済み」として拒否・記録される（Codex P2）", async () => {
+  const m = await send(f.authA, f.roomA, "@AI 取消と返信の競合");
+  const jc = await jobFor(m.id, f.pClaude);
+  const [holder, retractor, agent] = await Promise.all([db.connect(), db.connect(), db.connect()]);
+  try {
+    // 1) 別の送信処理が部屋の行をロックしている状態を作る
+    await holder.query("begin");
+    await holder.query("select 1 from public.rooms where id=$1 for update", [f.roomA]);
+    // 2) 送信者が取消を始める（元の投稿の行をロック。まだコミットしない）
+    await retractor.query("begin");
+    await retractor.query("set local role authenticated");
+    await retractor.query("select set_config('request.jwt.claim.sub', $1, true)", [f.authA]);
+    await retractor.query("select public.retract_message($1,$2)", [f.roomA, m.id]);
+    // 3) AI の返信を始め、ロック待ちに入るまで待つ
+    const pid = (await agent.query("select pg_backend_pid() as p")).rows[0].p;
+    const pending = reply(TOK.claude, jc.id, "取消と競合する返信", agent);
+    for (let i = 0; ; i++) {
+      const w = (await db.setup.query("select wait_event_type from pg_stat_activity where pid=$1", [pid])).rows[0]?.wait_event_type;
+      if (w === "Lock") break;
+      if (i > 200) throw new Error("返信がロック待ちに入らなかった");
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    // 4) 取消が先にコミットされ、その後で部屋のロックが外れる
+    await retractor.query("commit");
+    await holder.query("commit");
+    const r = await pending;
+    assert.deepEqual([r.ok, r.error], [false, "target_gone"], JSON.stringify(r));
+  } finally {
+    for (const c of [holder, retractor]) await c.query("rollback").catch(() => {});
+    await Promise.all([holder, retractor, agent].map((c) => c.end()));
+  }
+  assert.equal((await db.setup.query("select count(*)::int n from public.messages where reply_to_id=$1", [m.id])).rows[0].n, 0, "取消済みの投稿に返信が付いていない");
+  assert.equal(await lastEvent(jc.id), "reply_rejected_target_gone");
+  assert.notEqual((await jobFor(m.id, f.pClaude)).state, "replied");
+});

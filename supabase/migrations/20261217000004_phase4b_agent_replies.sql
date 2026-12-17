@@ -191,11 +191,6 @@ begin
     perform public.agent_log('reply_rejected_not_member', v_job.room_id, v_job.agent_id, v_job.id);
     return v_no || jsonb_build_object('error', 'not_member');
   end if;
-  select m.deleted_at into v_dead from public.messages m where m.room_id = v_job.room_id and m.id = v_job.message_id;
-  if v_dead is not null then
-    perform public.agent_log('reply_rejected_target_gone', v_job.room_id, v_job.agent_id, v_job.id);
-    return v_no || jsonb_build_object('error', 'target_gone');
-  end if;
   if v_job.created_at < now() - interval '24 hours' then
     perform public.agent_log('reply_rejected_expired', v_job.room_id, v_job.agent_id, v_job.id);
     return v_no || jsonb_build_object('error', 'expired');
@@ -205,8 +200,17 @@ begin
     return v_no || jsonb_build_object('error', 'invalid_body');
   end if;
 
-  -- 送信と同じ手順: 部屋の行ロックで直列化 → 採番 → 保存（返信先は元の投稿、client_message_id はジョブID）
+  -- ロックの順番は既存の関数とそろえる: ジョブ → 部屋の行（send_message と同じ）→ 元の投稿（send_message の返信先の外部キーと同じ向き）。
+  -- retract_message は元の投稿の行だけをロックし、部屋の行は取らないので、輪にならない。
   perform 1 from public.rooms r where r.id = v_job.room_id for update;
+  -- 元の投稿の取消状態は、ロックを取ってから確かめ、返信の保存（コミット）まで持つ（Codex P2）。
+  -- ロック待ちの間に取消がコミットされていれば、ここで最新の状態を読んで拒否する。逆にこちらが先なら、取消は返信の保存の後になる。
+  select m.deleted_at into v_dead from public.messages m where m.room_id = v_job.room_id and m.id = v_job.message_id for share;
+  if not found or v_dead is not null then
+    perform public.agent_log('reply_rejected_target_gone', v_job.room_id, v_job.agent_id, v_job.id);
+    return v_no || jsonb_build_object('error', 'target_gone');
+  end if;
+  -- 採番 → 保存（返信先は元の投稿、client_message_id はジョブID）
   update public.rooms set last_seq = last_seq + 1 where id = v_job.room_id returning last_seq into v_seq;
   perform set_config('minna.agent_replying', v_job.agent_id::text, true);
   insert into public.messages (room_id, sender_id, seq, kind, body, reply_to_id, client_message_id)
