@@ -145,8 +145,8 @@ export async function startSimBackend({ db, users, secret = crypto.randomBytes(3
             const listBucket = name;
             const { prefix = "", limit = 100 } = JSON.parse((await readBody(req)) || "{}");
             const pre = prefix ? `${String(prefix).replace(/\/$/, "")}/` : "";
-            const rows = await as((c) => c.query("select name from storage.objects where bucket_id=$1 and starts_with(name, $2) order by name limit $3", [listBucket, pre, Math.min(Number(limit) || 100, 1000)]).then((r) => r.rows));
-            return send(res, 200, rows.map((r) => ({ name: r.name.slice(pre.length), id: r.name })).filter((r) => !r.name.includes("/")));
+            const rows = await as((c) => c.query("select name, created_at from storage.objects where bucket_id=$1 and starts_with(name, $2) order by name limit $3", [listBucket, pre, Math.min(Number(limit) || 100, 1000)]).then((r) => r.rows));
+            return send(res, 200, rows.map((r) => ({ name: r.name.slice(pre.length), id: r.name, created_at: r.created_at })).filter((r) => !r.name.includes("/")));
           }
           if (req.method === "POST") {
             const buf = await readBodyBuf(req);

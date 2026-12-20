@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
-  AVATAR_BUCKET, AVATAR_MAX_BYTES, AVATAR_PX, AVATAR_SOURCE_MAX_BYTES, avatarPath, changeAvatar, checkAvatarSource, clearAvatarOf, squareCrop, staleAvatarPaths,
+  AVATAR_ABANDONED_MS, AVATAR_BUCKET, AVATAR_MAX_BYTES, AVATAR_PX, AVATAR_SOURCE_MAX_BYTES, avatarPath, changeAvatar, checkAvatarSource, clearAvatarOf, squareCrop, staleAvatarPaths,
   type AvatarStore,
 } from "../../lib/avatar.ts";
 import { IMAGE_CACHE_CONTROL } from "../../lib/image.ts";
@@ -41,29 +41,40 @@ test("置き場のパス・大きさ・種類は、マイグレーションの�
   assert.equal(AVATAR_PX, 256);
 });
 
-test("古い写真の後片付け: そのフォルダのうち、今のアイコン以外を全部（差し替え前・送ったが使われなかったもの）", () => {
-  const a = `${PID}/a.jpg`;
-  assert.deepEqual(staleAvatarPaths(PID, ["a.jpg", "b.jpg", "c.jpg"], a), [`${PID}/b.jpg`, `${PID}/c.jpg`]);
-  assert.deepEqual(staleAvatarPaths(PID, ["a.jpg", "b.jpg"], null), [`${PID}/a.jpg`, `${PID}/b.jpg`], "頭文字に戻したら全部");
-  assert.deepEqual(staleAvatarPaths(PID, [], null), []);
-  assert.deepEqual(staleAvatarPaths(PID, ["sub/", ".emptyFolderPlaceholder", "x.png", "b.jpg"], null), [`${PID}/b.jpg`], "フォルダ・目印・形の違うものは触らない");
+test("古い写真の後片付け: 外れた古い写真と、しばらく前に置かれたまま使われていない写真だけ。置いたばかりの写真（ほかの人が登録中かもしれない）は消さない", () => {
+  const now = Date.parse("2026-12-21T10:00:00Z");
+  const ago = (ms: number) => new Date(now - ms).toISOString();
+  const e = (name: string, ms: number) => ({ name, created_at: ago(ms) });
+  const keep = `${PID}/keep.jpg`;
+  // old.jpg: 差し替えで外れた（作られた時刻にかかわらず消す）／abandoned.jpg: 置いたまま使われなかった（古い）／fresh.jpg: 置いたばかり（登録中かもしれない）
+  assert.deepEqual(
+    staleAvatarPaths(PID, [e("keep.jpg", 3e6), e("old.jpg", 1000), e("abandoned.jpg", AVATAR_ABANDONED_MS + 1), e("fresh.jpg", 5000)], keep, `${PID}/old.jpg`, now),
+    [`${PID}/old.jpg`, `${PID}/abandoned.jpg`]);
+  assert.deepEqual(staleAvatarPaths(PID, [e("a.jpg", 5000)], null, `${PID}/a.jpg`, now), [`${PID}/a.jpg`], "頭文字に戻したら外れた写真は消す");
+  assert.deepEqual(staleAvatarPaths(PID, [], null, null, now), []);
+  assert.deepEqual(staleAvatarPaths(PID, [], keep, keep, now), [], "今のアイコンは消さない");
+  assert.deepEqual(staleAvatarPaths(PID, [], keep, `${PID}/x.jpg`, now), [`${PID}/x.jpg`], "一覧が取れなくても外れた写真は消す");
+  assert.deepEqual(staleAvatarPaths(PID, [{ name: "nodate.jpg" }, e("sub/", 9e9), e(".emptyFolderPlaceholder", 9e9), e("x.png", 9e9)], null, null, now), [], "時刻が分からない・フォルダ・目印・形の違うものは触らない");
+  assert.deepEqual(staleAvatarPaths("other", [e("a.jpg", 9e9)], null, `${PID}/a.jpg`, now), ["other/a.jpg"], "ほかのフォルダの古いパスは混ぜない");
+  assert.ok(AVATAR_ABANDONED_MS >= 5 * 60_000, "登録までの時間（写真の作り直し・通信）より十分長い");
 });
 
 // 置き場と DB の代役（呼ばれた順に記録する）
 function fakeStore(opts: { setError?: string; listError?: boolean; uploadError?: boolean; files?: string[]; old?: string | null } = {}) {
   const calls: string[] = [];
   let files = [...(opts.files ?? [])];
+  const born = new Map<string, number>(files.map((n) => [n, Date.now() - 3_600_000])); // 前から置いてあるもの: 1時間前
   let current: string | null = null;
   const store: AvatarStore = {
     upload: async (path, body, o) => {
       calls.push(`upload ${path} ${o.contentType} ${o.upsert} ${o.headers["cache-control"]} ${body.byteLength}`);
       if (opts.uploadError) return { error: { status: 500 } };
-      files.push(path.split("/")[1]); return { error: null };
+      files.push(path.split("/")[1]); born.set(path.split("/")[1], Date.now()); return { error: null };
     },
     list: async (folder) => {
       calls.push(`list ${folder}`);
       if (opts.listError) return { data: null, error: { status: 500 } };
-      return { data: files.map((name) => ({ name })), error: null };
+      return { data: files.map((name) => ({ name, created_at: new Date(born.get(name) ?? Date.now()).toISOString() })), error: null };
     },
     remove: async (paths) => { calls.push(`remove ${paths.join(",")}`); files = files.filter((n) => !paths.includes(`${PID}/${n}`)); return { error: null }; },
     setAvatar: async (pid, path) => {
@@ -73,7 +84,8 @@ function fakeStore(opts: { setError?: string; listError?: boolean; uploadError?:
     },
     clearAvatar: async (pid) => { calls.push(`clear ${pid}`); const old = current ?? opts.old ?? null; current = null; return { data: old, error: null }; },
   };
-  return { store, calls, files: () => files };
+  const addFile = (name: string, at = Date.now()) => { files.push(name); born.set(name, at); };
+  return { store, calls, files: () => files, addFile };
 }
 
 test("変える: 作り直した JPEG を自分（または AI）のフォルダへキャッシュさせずに送り、登録し、フォルダの古い写真を消す", async () => {
@@ -120,4 +132,13 @@ test("頭文字に戻す: 登録を外し、フォルダの写真を全部消す
   assert.equal((await clearAvatarOf(s.store, PID)).ok, true);
   assert.deepEqual(s.calls, [`clear ${PID}`, `list ${PID}`, `remove ${PID}/a.jpg,${PID}/b.jpg`]);
   assert.deepEqual(s.files(), []);
+});
+
+test("同時に同じ AI のアイコンを変えても、ほかの人が登録中の写真を消さない（Codex の指摘）", async () => {
+  // A が登録して後片付けをする間に、B が置いたばかりでまだ登録していない写真がフォルダにある
+  const s = fakeStore({ files: ["old.jpg"], old: `${PID}/old.jpg` });
+  s.addFile("b-inflight.jpg"); // B が今置いた
+  assert.equal((await changeAvatar(s.store, PID, new Blob([new Uint8Array(10)], { type: "image/jpeg" }))).ok, true);
+  assert.ok(s.files().includes("b-inflight.jpg"), "B の写真は残る（このあと B が登録できる）");
+  assert.ok(!s.files().includes("old.jpg"), "外れた写真は消える");
 });

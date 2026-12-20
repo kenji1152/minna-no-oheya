@@ -1,7 +1,7 @@
 // アイコンの写真（docs/design.md §18.2）。端末側の部品。
 //  - 選んだ写真を真ん中の正方形に切り抜き、256px の JPEG に作り直してから送る（Canvas で描き直すので、位置情報などの付加情報は残らない）。
 //  - 置き場は非公開バケット avatars の <参加者ID>/<UUID>.jpg。キャッシュさせない（lib/image.ts と同じ）。
-//  - 変える・戻すたびに、そのフォルダの「今のアイコン以外」を消す（古い写真を残し続けない）。
+//  - 変える・戻すたびに、外れた古い写真と、置いたまま使われなかった写真を消す（古い写真を残し続けない）。
 import { IMAGE_CACHE_CONTROL, sniffImage } from "./image.ts";
 
 export const AVATAR_BUCKET = "avatars";
@@ -32,9 +32,28 @@ export const AVATAR_ERROR_TEXT = {
   failed: "アイコンを変えられませんでした。通信を確かめて、もう一度お試しください",
 } as const;
 
-/** フォルダの一覧から、消す写真（今のアイコン以外の .jpg）。フォルダ・目印のファイル・形の違うものは触らない。 */
-export function staleAvatarPaths(folder: string, names: readonly string[], keep: string | null): string[] {
-  return names.filter((n) => /^[^/]+\.jpg$/.test(n)).map((n) => `${folder}/${n}`).filter((p) => p !== keep);
+/** 置いたまま登録されなかった写真を「捨てられた」と見なすまでの時間。これより新しい写真は、ほかの人が登録中かもしれないので消さない。 */
+export const AVATAR_ABANDONED_MS = 10 * 60_000;
+
+/**
+ * 消す写真: (1) 差し替え・戻すで外れた写真（old。今のアイコンでなければ）と、
+ * (2) フォルダのうち、置かれてから AVATAR_ABANDONED_MS 以上たっていて、今のアイコンではないもの（登録に失敗して残ったもの）。
+ * 置いたばかりの写真は、同じ AI のアイコンをほかの人が同時に変えている途中かもしれないので消さない（Codex の指摘）。
+ * フォルダ・目印のファイル・形の違うもの・作られた時刻が分からないものは触らない。
+ */
+export function staleAvatarPaths(
+  folder: string, entries: readonly { name: string; created_at?: string | null }[], keep: string | null, old: unknown, now: number,
+): string[] {
+  const out: string[] = [];
+  if (typeof old === "string" && old !== keep && old.startsWith(`${folder}/`)) out.push(old);
+  for (const e of entries) {
+    if (!/^[^/]+\.jpg$/.test(e.name)) continue;
+    const path = `${folder}/${e.name}`;
+    const t = e.created_at ? Date.parse(e.created_at) : NaN;
+    if (path === keep || out.includes(path) || !Number.isFinite(t) || now - t < AVATAR_ABANDONED_MS) continue;
+    out.push(path);
+  }
+  return out;
 }
 
 /**
@@ -65,7 +84,7 @@ type Err = { status?: unknown; statusCode?: unknown; message?: string } | null |
 /** 置き場と DB の操作（画面では supabase から作る。テストでは代役）。 */
 export type AvatarStore = {
   upload(path: string, body: ArrayBuffer, opts: { contentType: string; upsert: boolean; headers: Record<string, string> }): PromiseLike<{ error: Err }>;
-  list(folder: string): PromiseLike<{ data: { name: string }[] | null; error: Err }>;
+  list(folder: string): PromiseLike<{ data: { name: string; created_at?: string | null }[] | null; error: Err }>;
   remove(paths: string[]): PromiseLike<{ error: Err }>;
   setAvatar(participantId: string, path: string): PromiseLike<{ data: unknown; error: Err }>;
   clearAvatar(participantId: string): PromiseLike<{ data: unknown; error: Err }>;
@@ -74,11 +93,10 @@ export type AvatarResult = { ok: true } | { ok: false; reason: "too_big" | "deni
 
 const deniedError = (e: Err) => /not allowed to change this avatar|must be under the participant folder|row-level security/i.test(String((e as { message?: string })?.message ?? ""));
 
-/** フォルダの「今のアイコン以外」を消す。一覧が取れないときは、分かっている古い写真だけ消す。失敗しても変更そのものは成功のまま。 */
+/** 外れた古い写真と、捨てられた写真を消す。一覧が取れないときは外れた写真だけ。失敗しても変更そのものは成功のまま。 */
 async function sweep(store: AvatarStore, participantId: string, keep: string | null, old: unknown) {
   const { data, error } = await store.list(participantId);
-  const stale = !error && data ? staleAvatarPaths(participantId, data.map((x) => x.name), keep)
-    : typeof old === "string" && old !== keep ? [old] : [];
+  const stale = staleAvatarPaths(participantId, !error && data ? data : [], keep, old, Date.now());
   if (stale.length) await store.remove(stale);
 }
 
