@@ -12,10 +12,15 @@ const check = async (name, fn) => { try { await fn(); console.log("ok  ", name);
 async function withServer(env, port, fn) {
   const clean = { ...process.env, PORT: String(port) };
   delete clean.NEXT_PUBLIC_SUPABASE_URL; delete clean.NEXT_PUBLIC_SUPABASE_ANON_KEY;
-  const srv = spawn("npx", ["next", "start", "-p", String(port)], { env: { ...clean, ...env }, stdio: "pipe" });
+  // npx の子（next-server）まで止めるため、別のプロセスグループで起こし、グループごと止める
+  // （npx だけを止めると next-server が残り、次の実行が古いビルドに当たる）
+  const srv = spawn("npx", ["next", "start", "-p", String(port)], { env: { ...clean, ...env }, stdio: "pipe", detached: true });
   const base = `http://127.0.0.1:${port}`;
   for (let i = 0; i < 60; i++) { try { await fetch(base + "/login"); break; } catch { await new Promise((r) => setTimeout(r, 250)); } }
-  try { await fn(base); } finally { srv.kill("SIGTERM"); await new Promise((r) => setTimeout(r, 300)); }
+  try { await fn(base); } finally {
+    try { process.kill(-srv.pid, "SIGTERM"); } catch { srv.kill("SIGTERM"); }
+    await new Promise((r) => setTimeout(r, 300));
+  }
 }
 const get = (u, o = {}) => fetch(u, { redirect: "manual", ...o });
 
@@ -45,7 +50,7 @@ for (const [label, env, port] of configs) {
       assert.ok(!/新規登録|サインアップ|sign ?up|マジックリンク|認証コード|SMS/i.test(t));
       assert.ok(t.includes('type="password"'));
     });
-    await check("PWA: manifest（standalone・アイコン）・apple-touch-icon・メタタグ。Service Workerなし", async () => {
+    await check("PWA: manifest（standalone・アイコン）・apple-touch-icon・メタタグ。Service Worker は通知だけ（ログイン画面では登録しない・fetch/キャッシュなし）", async () => {
       const mr = await get(base + "/manifest.webmanifest");
       assert.equal(mr.status, 200);
       const m = await mr.json();
@@ -59,7 +64,12 @@ for (const [label, env, port] of configs) {
       assert.match(t, /viewport-fit=cover/);
       assert.match(t, /noindex/);
       assert.ok(!/serviceWorker/.test(t));
-      const sw = await get(base + "/sw.js"); assert.notEqual(sw.status, 200);
+      // 通知用の Service Worker（作業票 #17・PR B）: 中身は通知だけ。fetch を扱わず、キャッシュも使わない。キャッシュさせない
+      const sw = await get(base + "/sw.js"); assert.equal(sw.status, 200);
+      assert.match(sw.headers.get("cache-control") ?? "", /no-store/);
+      const swText = await sw.text();
+      assert.match(swText, /addEventListener\("push"/);
+      assert.ok(!/addEventListener\("fetch"|\bcaches\b/.test(swText));
     });
     await check("manifest・アイコンは未ログインでも取得できる（個人情報なし）／本文系は no-store", async () => {
       const r = await get(base + "/");

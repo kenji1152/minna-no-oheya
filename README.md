@@ -34,7 +34,7 @@ npm run build       # 本番ビルド
 npm run test:unit   # 再同期・送受信コントローラー(§11.2)・JST/本文検査・管理ライブラリのガード
 npm run test:db     # 本物のPostgreSQLで: 同時再送(§11.1)・RLS・購読ポリシー・招待/有効化/無効化の状態遷移（疑似Supabase。下記）
 npm run test:real   # 要Docker。実Auth(GoTrue)・実Realtime・実PostgREST・実Postgresを隔離ローカルに起動し、アクセス制御・無効化の反映時間・実アプリ(ブラウザ)を検査して必ず片付ける（下記）
-npm run smoke       # 要 build。未ログインの拒否・PWA・no-store・Service Workerなし
+npm run smoke       # 要 build。未ログインの拒否・PWA・no-store・Service Worker は通知だけ
 npm run test:sim    # 要 Playwright。実ブラウザ(Chromium)×専用ビルドの実アプリ×代役サーバー(tests/sim。本物のAuth/REST/Realtime/Storageではない)で、フェーズ3の画面操作を検査。ブラウザが無ければ skip
 npm run test:proxy  # 要 Playwright（buildは不要）。専用にビルド・起動し、x-forwarded-host付きのプロキシ越しでもログイン(Server Action)が拒否されない。作業元の.env*・既存の.nextは使わない。ブラウザが無いと実ブラウザの検査は skip（REQUIRE_BROWSER=1 で失敗扱い）
 ```

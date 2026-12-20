@@ -211,3 +211,21 @@ export async function agentStatus(admin, roomId) {
     limits: limRes.error ? [] : limRes.data ?? [],
   };
 }
+
+/**
+ * 通知（作業票 #17・PR B）: DB が新しい投稿のたびに起こす入口（/api/push/hook）と合言葉を設定する。off で止める。
+ * 合言葉はアプリの環境変数 PUSH_HOOK_SECRET と同じ値。戻り値・ログには出さない。
+ */
+export async function setPushHook(admin, { url, secret, off } = {}) {
+  if (off) {
+    must(await admin.rpc("admin_set_push_hook", { p_url: null, p_secret: null }), "通知の入口");
+    return { on: false };
+  }
+  let u;
+  try { u = new URL(String(url ?? "")); } catch { throw new Error("--url は https の URL です"); }
+  if (u.protocol !== "https:") throw new Error("--url は https の URL です");
+  if (u.pathname !== "/api/push/hook" || u.search || u.hash) throw new Error("--url は <アプリのURL>/api/push/hook です");
+  if (typeof secret !== "string" || secret.length < 32 || secret.length > 200) throw new Error("合言葉（PUSH_HOOK_SECRET）は 32 文字以上 200 文字以下です");
+  must(await admin.rpc("admin_set_push_hook", { p_url: u.toString(), p_secret: secret }), "通知の入口");
+  return { on: true };
+}

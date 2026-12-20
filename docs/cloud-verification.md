@@ -257,3 +257,27 @@ npm run cloud:preflight                                    # NG が無いこと
 - アプリと DB の順番: DB を先に更新する。古いアプリのままでも動く（今までどおり合図つきの投稿だけで届ける。返信が必要として扱う）。新しいアプリを古い DB に向けると、既読の色が黒だけになり、`agent_read` が無いので「読んだだけ」は使えない。
 - 部屋を「全部の投稿」にするのは、DB の更新の後で、管理 CLI の `agent-room-mode` で部屋ごとに行う。
 - ラバちゃんの待ち受けの設定（README の「作業票 #17 で変えること」）を先に済ませる。済ませる前に「全部の投稿」にすると、返信の要らない依頼のメールにも返信してしまう可能性がある。
+
+### 10.3 作業票 #17・PR B（通知）: 20261221000001
+
+`20261221000001_push_notifications.sql` は追加だけ（表3つ・関数・トリガー）。既存の投稿・部屋は変えない。順番は DB → 環境変数 → 起こす先の設定。
+
+```bash
+npm run db:status                                          # pending=20261221000001 だけであること（PR A の 20261220000001 を先に）
+npm run db:update -- apply --confirm <ref> --through 20261221000001
+npm run cloud:preflight                                    # NG が無いこと
+```
+
+1. Supabase のダッシュボードで拡張 `pg_net` を有効にする（Database → Extensions）。無料枠に含まれる。入れないと DB から入口を呼べない（投稿は止まらない。知らせは出ない）。
+2. `npm run push:keys` で値を作り、Netlify の環境変数に4つ（`NEXT_PUBLIC_VAPID_PUBLIC_KEY`・`VAPID_PRIVATE_KEY`・`VAPID_SUBJECT`・`PUSH_HOOK_SECRET`）を入れ、ビルドし直す（公開鍵はビルドに入る）。`SUPABASE_SERVICE_ROLE_KEY` は PR A と同じ。
+3. DB に起こす先を入れる（合言葉は環境変数から読む。画面には出ない）:
+   ```bash
+   PUSH_HOOK_SECRET=<2 と同じ値> npm run admin:cloud -- push-hook --url <アプリのURL>/api/push/hook
+   ```
+   本番は SQL エディタで `select public.admin_set_push_hook('<アプリのURL>/api/push/hook', '<2 と同じ合言葉>');` でもよい。止めるときは `push-hook --off`（または両方 `null`）。
+4. iPhone（iOS 16.4 以降）: Safari で開いて「ホーム画面に追加」→ 追加したアプリで開く →「通知をオンにする」→ 許可。別の人の端末から投稿して、知らせが出ること・押すとお部屋が開くことを確かめる。
+
+- 適用・環境変数・拡張の有効化は人の作業（賢治さんの判断のあと）。この PR では実 DB・本番の設定に触れていない。
+- アプリと DB の順番: 新しいアプリを古い DB に向けても、ボタンを押すと「通知をオンにできませんでした」と出るだけ（登録の関数が無い）。DB を先に更新する。
+- 5 分ごとの起動（pg_cron）は任意（docs/design.md §17.4）。
+

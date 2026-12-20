@@ -16,11 +16,13 @@
 //   agent-limits --agent lava|claude [--per-hour N] [--per-day N] [--stale-minutes N]   AI ごとの上限（1時間・1日の回数、読まれない依頼の期限）
 //   agent-member --room <uuid> --participant <AIのID> --state active|left|revoked   AI の退室・無効化・戻す
 //   agent-status --room <uuid>                                 スイッチ・ジョブ・記録（内部IDと状態だけ）
+// 作業票 #17・PR B（通知。docs/design.md §17）:
+//   push-hook --url <アプリのURL>/api/push/hook | --off      DB が新しい投稿のたびに起こす入口。合言葉は環境変数 PUSH_HOOK_SECRET から読む（画面に出さない）
 //   agent-reply-url --job <ジョブID> --base <アプリのURL>     ラバちゃん用の返信の入口の URL（body なし・§15.7）を .local/agent-reply-urls/ にだけ保存
 //                       トークンは AGENT_LAVA_REPLY_TOKEN、無ければ agent-token で保存したファイルから読む。URL・鍵は画面に出さない
 // 出力は 時刻・内部ID・変更種別 だけ。メール・パスワード・鍵は出さない（新規アカウントの初期パスワードは .local/test-accounts.txt に権限600で保存）。
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { agentStatus, lavaReplyLink, setAgentEnabled, setAgentLimits, setAgentMemberState, setAgentRoom, setAgentRoomMode, setAgentToken } from "./admin-lib.mjs";
+import { agentStatus, lavaReplyLink, setAgentEnabled, setAgentLimits, setAgentMemberState, setAgentRoom, setAgentRoomMode, setAgentToken, setPushHook } from "./admin-lib.mjs";
 import { activateInvitation, cleanupMember, createAdmin, deactivateMember, expireStale, inviteHuman, listState, logLine, reactivateMember, revokeInvitation } from "./admin-lib.mjs";
 
 const [cmd, ...rest] = process.argv.slice(2);
@@ -87,6 +89,10 @@ try {
     need("agent");
     const r = await setAgentLimits(admin, opt.agent, { perHour: opt["per-hour"], perDay: opt["per-day"], staleMinutes: opt["stale-minutes"] });
     console.log(logLine("agent_limits_set", { agent: r.agentKey, per_hour: String(r.perHour), per_day: String(r.perDay), stale_minutes: String(r.staleMinutes ?? "-") }));
+  } else if (cmd === "push-hook") {
+    if (!!opt.url === !!opt.off) throw new Error("--url <アプリのURL>/api/push/hook か --off のどちらか1つを付けてください");
+    const r = await setPushHook(admin, opt.off ? { off: true } : { url: opt.url, secret: process.env.PUSH_HOOK_SECRET });
+    console.log(logLine(r.on ? "push_hook_on" : "push_hook_off", {}));
   } else if (cmd === "agent-member") {
     need("room", "participant", "state");
     console.log(logLine("agent_member_state", { room: opt.room, participant: opt.participant, state: await setAgentMemberState(admin, opt.room, opt.participant, opt.state) }));
@@ -109,7 +115,7 @@ try {
     writeFileSync(`${dir}/${r.jobId}.txt`, `${r.url}\n`, { mode: 0o600 });
     console.log(logLine("agent_reply_url_saved", { job: r.jobId, state: r.state, saved_to: `${dir}/${r.jobId}.txt` }));
   } else {
-    console.error("使い方: invite | activate | revoke | deactivate | reactivate | expire-stale | cleanup | status | agent-token | agent-on | agent-off | agent-room | agent-room-mode | agent-limits | agent-member | agent-status | agent-reply-url（先頭のコメント参照）");
+    console.error("使い方: invite | activate | revoke | deactivate | reactivate | expire-stale | cleanup | status | agent-token | agent-on | agent-off | agent-room | agent-room-mode | agent-limits | agent-member | agent-status | agent-reply-url | push-hook（先頭のコメント参照）");
     process.exit(2);
   }
 } catch (e) {

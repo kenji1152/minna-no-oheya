@@ -10,11 +10,16 @@ import http from "node:http";
 import { fileURLToPath } from "node:url";
 import { buildIsolated, cleanup, freePort, prepareIsolatedApp, startIsolated } from "./isolated-app.mjs";
 import { jobKey } from "../../lib/agent-reply-link.ts";
+import { generateVAPIDKeys } from "web-push";
 
 const SRC = fileURLToPath(new URL("../../", import.meta.url));
 const TOKEN = `minna_agent_${"e".repeat(40)}`;
 const ANON = "fictional-anon-key-for-test";
 const JOB = "11111111-2222-4333-8444-555555555555";
+// 通知の入口（作業票 #17・PR B）: 合言葉・管理用キー・VAPID はすべて架空（このテストの中だけ）
+const HOOK_SECRET = "h".repeat(40);
+const SERVICE = "fictional-service-key-for-test";
+const VAPID = generateVAPIDKeys();
 let appDir, fakeDb, base, baseClosed, procs = [];
 const calls = [];
 const replied = new Set();
@@ -28,6 +33,8 @@ before(async () => {
       const args = raw ? JSON.parse(raw) : {};
       calls.push({ method: req.method, path: req.url, apikey: req.headers.apikey, auth: req.headers.authorization, args });
       res.setHeader("content-type", "application/json");
+      if (req.url === "/rest/v1/rpc/push_claim") return res.end("[]");
+      if (req.url === "/rest/v1/rpc/push_finish") return res.end("null");
       if (req.url !== "/rest/v1/rpc/agent_reply") { res.statusCode = 404; return res.end("{}"); }
       if (args.p_token !== TOKEN) return res.end(JSON.stringify({ ok: false, error: "unauthorized" }));
       if (replied.has(args.p_job_id)) return res.end(JSON.stringify({ ok: true, duplicate: true, message_id: "m1" }));
@@ -38,9 +45,12 @@ before(async () => {
   await new Promise((r) => fakeDb.listen(0, "127.0.0.1", r));
   const supa = { NEXT_PUBLIC_SUPABASE_URL: `http://127.0.0.1:${fakeDb.address().port}`, NEXT_PUBLIC_SUPABASE_ANON_KEY: ANON };
   appDir = prepareIsolatedApp(SRC);
-  await buildIsolated(appDir, SRC, supa);
+  await buildIsolated(appDir, SRC, { ...supa, NEXT_PUBLIC_VAPID_PUBLIC_KEY: VAPID.publicKey });
   const p1 = await freePort();
-  procs.push((await startIsolated(appDir, SRC, p1, { ...supa, AGENT_LAVA_REPLY_TOKEN: TOKEN })).proc);
+  procs.push((await startIsolated(appDir, SRC, p1, {
+    ...supa, AGENT_LAVA_REPLY_TOKEN: TOKEN, PUSH_HOOK_SECRET: HOOK_SECRET, SUPABASE_SERVICE_ROLE_KEY: SERVICE,
+    NEXT_PUBLIC_VAPID_PUBLIC_KEY: VAPID.publicKey, VAPID_PRIVATE_KEY: VAPID.privateKey, VAPID_SUBJECT: "https://app.example.test",
+  })).proc);
   base = `http://127.0.0.1:${p1}`;
   const p2 = await freePort();
   procs.push((await startIsolated(appDir, SRC, p2, { ...supa, AGENT_LAVA_REPLY_TOKEN: "なし" })).proc);
@@ -59,11 +69,11 @@ const get = (u) => fetch(u, { redirect: "manual" });
 test("認証ゲート: 入口のパスちょうどだけ通る。ほかのパスは今までどおり /login へ", async () => {
   const r = await get(url(base, { job: JOB, key: "x" }));
   assert.equal(r.status, 403);
-  for (const p of ["/", "/api/agent-dispatch", "/api/agent-reply", "/api/agent-reply/lava/", "/api/agent-reply/lava/x", "/api/agent-reply/lavax", "/api/agent-reply/claude"]) {
+  for (const p of ["/", "/api/agent-dispatch", "/api/push", "/api/push/hook/", "/api/push/hookx", "/sw.jsx", "/api/agent-reply", "/api/agent-reply/lava/", "/api/agent-reply/lava/x", "/api/agent-reply/lavax", "/api/agent-reply/claude"]) {
     const o = await get(`${base}${p}`);
     assert.ok([307, 308].includes(o.status), `${p} → ${o.status}`);
-    // 末尾スラッシュは Next が先にスラッシュなしへ寄せる（308）。寄せた先は入口だが、それ以外は /login。
-    if (p !== "/api/agent-reply/lava/") assert.match(o.headers.get("location") ?? "", /\/login$/, p);
+    // 末尾スラッシュは Next が先にスラッシュなしへ寄せる（308）。寄せた先は入口（返信・通知）だが、それ以外は /login。
+    if (p !== "/api/agent-reply/lava/" && p !== "/api/push/hook/") assert.match(o.headers.get("location") ?? "", /\/login$/, p);
   }
 });
 
@@ -103,4 +113,38 @@ test("返信用トークンが「なし」なら入口は閉じている（404�
   assert.equal(calls.length, n0);
   const other = await get(`${baseClosed}/`);
   assert.match(other.headers.get("location") ?? "", /\/login$/);
+});
+
+// ======================================================================== 通知の入口・Service Worker（作業票 #17・PR B）
+const hook = (b, headers = {}, method = "POST") => fetch(`${b}/api/push/hook`, { method, headers: { "content-type": "application/json", ...headers }, body: method === "POST" ? "{}" : undefined, redirect: "manual" });
+
+test("通知の入口: ログインなしで届くが、合言葉が無い・違うと 401（DB は呼ばない）。GET は受けない", async () => {
+  const n0 = calls.length;
+  assert.equal((await hook(base)).status, 401);
+  assert.equal((await hook(base, { "x-minna-push-secret": "x".repeat(40) })).status, 401);
+  assert.equal((await hook(baseClosed, { "x-minna-push-secret": HOOK_SECRET })).status, 401, "合言葉が未設定のアプリは閉じている");
+  assert.equal((await hook(base, {}, "GET")).status, 405);
+  assert.equal(calls.length, n0);
+});
+
+test("通知の入口: 合言葉が合えば、管理用キーで送信待ちを取り出す（送るものが無ければ 0 件）。応答は件数だけ", async () => {
+  const n0 = calls.length;
+  const r = await hook(base, { "x-minna-push-secret": HOOK_SECRET });
+  assert.equal(r.status, 200);
+  const j = await r.json();
+  assert.deepEqual(j, { ok: true, push: { configured: true, sent: 0, gone: 0, failed: 0 } });
+  const mine = calls.slice(n0);
+  assert.deepEqual(mine.map((c) => c.path), ["/rest/v1/rpc/push_claim"]);
+  assert.equal(mine[0].apikey, SERVICE);
+  assert.match(r.headers.get("cache-control") ?? "", /no-store/);
+});
+
+test("Service Worker: ログインなしで取れる（通知のためだけの中身）。キャッシュさせない", async () => {
+  const r = await get(`${base}/sw.js`);
+  assert.equal(r.status, 200);
+  assert.match(r.headers.get("content-type") ?? "", /javascript/);
+  assert.match(r.headers.get("cache-control") ?? "", /no-store/);
+  const text = await r.text();
+  assert.match(text, /addEventListener\("push"/);
+  assert.equal(/addEventListener\("fetch"/.test(text), false);
 });

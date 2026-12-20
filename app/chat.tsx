@@ -9,6 +9,8 @@ import { STAMPS, stampOf } from "@/lib/stamps";
 import { checkImage, classifyImageError, downloadImageFresh, IMAGE_BUCKET, IMAGE_ERROR_TEXT, imagePath, uploadImageNoStore, type ImageFetch } from "@/lib/image";
 import { canRetract, idsToRefresh, mergeQuoteCache, trackInflight, type InflightMap, pickQuoteSource, quotePreview, RETRACTED_TEXT } from "@/lib/quote";
 import { firstUnreadSeq, mergeReads, readMark, readTarget, type AgentKeyOf } from "@/lib/read-state";
+import { forgetPushDevice } from "@/lib/push-client";
+import { PushToggle } from "./push-toggle";
 
 export type Person = { id: string; kind: "human" | "agent"; display_name: string; avatar_key: string; status: string; former?: boolean };
 export type Msg = {
@@ -111,6 +113,8 @@ export function Chat(props: {
     lockedRef.current = true;
     setLocked(true);
     await supabase.removeAllChannels();
+    // この端末の通知の購読と Service Worker も外す（DB の登録は、無効化のときに DB 側で消えている）
+    await forgetPushDevice(null).catch(() => {});
     // サーバーへの通信なしで、この端末のログイン情報（Cookie）を確実に消す。通信が失敗しても残さない。
     // （サーバー側の取り消しは管理者の無効化でAuth側も停止済み。ここは端末側の後始末）
     await supabase.auth.signOut({ scope: "local" });
@@ -510,7 +514,9 @@ export function Chat(props: {
     <div className="chat">
       <header className="chat-head">
         <h1>{room.name}</h1>
-        <form action={props.signOutAction}><button className="link" type="submit">ログアウト</button></form>
+        <PushToggle supabase={supabase} />
+        {/* ログアウトの前に、この端末の通知の登録を消す（DB の自分の分・ブラウザの購読・Service Worker） */}
+        <form action={async () => { await forgetPushDevice(supabase).catch(() => {}); await props.signOutAction(); }}><button className="link" type="submit">ログアウト</button></form>
       </header>
       <div className="members" aria-label="メンバー">
         {people.filter((p) => !p.former).map((p) => (

@@ -2,8 +2,10 @@ import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
 import { supabaseEnv } from "./lib/supabase/env";
 
-// ログインなしで開けるのは、ラバちゃん用の返信の入口（GET。ジョブごとの鍵で確かめる）の、このパスちょうどだけ（docs/design.md §15.7）。
-export const PUBLIC_EXACT_PATHS: readonly string[] = ["/api/agent-reply/lava"];
+// ログインなしで開けるのは、次のパスちょうどだけ。
+//  - ラバちゃん用の返信の入口（GET。ジョブごとの鍵で確かめる。docs/design.md §15.7）
+//  - 通知の入口（POST。DB から呼ばれる。合言葉で確かめる。docs/design.md §17）
+export const PUBLIC_EXACT_PATHS: readonly string[] = ["/api/agent-reply/lava", "/api/push/hook"];
 
 // 認証ゲート。ログインしていないリクエストは /login へ。環境変数が無いときも同じ（閉じたまま）。
 // ここは入口の1枚目。データの本当の拒否はDBのRLS（supabase/migrations）が行う。
@@ -47,6 +49,6 @@ export async function proxy(request: NextRequest) {
 }
 
 export const config = {
-  // manifest・アイコン・静的ファイルは公開してよい中身（個人情報なし）なので対象外。
-  matcher: ["/((?!_next/static|_next/image|manifest.webmanifest|icons/|favicon.ico).*)"],
+  // manifest・アイコン・静的ファイル・通知用の Service Worker（sw.js。個人情報なし）は公開してよい中身なので対象外。
+  matcher: ["/((?!_next/static|_next/image|manifest.webmanifest|icons/|favicon.ico|sw\\.js$).*)"],
 };
