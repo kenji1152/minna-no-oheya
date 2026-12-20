@@ -69,7 +69,7 @@ function handleRequest_(e) {
   var body = typeof req.body === 'string' ? req.body : '';
   var replyUrl = typeof req.reply_url === 'string' ? req.reply_url : '';
   if (!UUID_RE.test(jobId)) return { ok: false, error: 'bad_job' };
-  if (!body.trim() || body.length > MAX_BODY) return { ok: false, error: 'bad_body' };
+  if (!body.trim() || codePoints_(body) > MAX_BODY) return { ok: false, error: 'bad_body' };
   if (!validReplyUrl_(replyUrl, origin, jobId)) return { ok: false, error: 'bad_reply_url' };
 
   var lock = LockService.getScriptLock();
@@ -144,6 +144,21 @@ function safeEqual_(a, b) {
   var diff = a.length ^ b.length;
   for (var i = 0; i < b.length; i++) diff |= (i < a.length ? a.charCodeAt(i) : 0) ^ b.charCodeAt(i);
   return diff === 0;
+}
+
+// 文字数はアプリ（[...body].length）・DB（char_length）と同じコードポイント単位で数える（絵文字などのサロゲートペアは1文字）。
+// body.length は UTF-16 の単位なので、絵文字の多い投稿を2倍に数えてしまう（Codex P2）。
+function codePoints_(s) {
+  var n = 0;
+  for (var i = 0; i < s.length; i++) {
+    var c = s.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length) {
+      var d = s.charCodeAt(i + 1);
+      if (d >= 0xdc00 && d <= 0xdfff) i++;
+    }
+    n++;
+  }
+  return n;
 }
 
 function trim_(v) {

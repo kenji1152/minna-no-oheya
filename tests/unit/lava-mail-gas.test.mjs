@@ -97,6 +97,21 @@ test("合言葉が違う・無い・形の違う依頼は断り、メールを�
   assert.equal(g.sent.length, 0);
 });
 
+test("投稿の長さはアプリ・DB と同じコードポイント単位で数える（絵文字1000個・ちょうど2000文字は通る、2001文字は断る）（Codex P2）", () => {
+  const ok = ["@AI " + "😀".repeat(1000), "😀".repeat(2000), "あ".repeat(2000), "x".repeat(1999) + "😀", "𠮷".repeat(2000)];
+  ok.forEach((body, i) => {
+    const j = `${String(i + 1).padStart(8, "0")}-aaaa-4333-8444-555555555555`;
+    const g = gas();
+    assert.deepEqual(g.post(goodReq({ job_id: j, reply_url: lavaReplyUrl(ORIGIN, REPLY_TOKEN, j), body })), { ok: true }, `${[...body].length}文字`);
+    assert.equal(g.sent.length, 1);
+  });
+  for (const body of ["😀".repeat(2001), "x".repeat(2001), "x".repeat(2000) + "😀"]) {
+    const g = gas();
+    assert.deepEqual(g.post(goodReq({ body })), { ok: false, error: "bad_body" }, `${[...body].length}文字`);
+    assert.equal(g.sent.length, 0);
+  }
+});
+
 test("リクエストから宛先・件名は変えられない（余計な項目は無視）", () => {
   const g = gas();
   g.post(goodReq({ to: "attacker@example.invalid", subject: "x", cc: "a@example.invalid", htmlBody: "<b>" }));
