@@ -60,8 +60,8 @@ before(async () => {
 });
 after(async () => { await db?.drop(); });
 beforeEach(async () => {
-  await setLimits("lava", 1000, 10000, 60);
-  await setLimits("claude", 1000, 10000, 60);
+  await setLimits("lava", 1000, 10000, 15);
+  await setLimits("claude", 1000, 10000, 15);
 });
 
 // ======================================================================== 参加のしかた
@@ -269,12 +269,74 @@ test("期限: 届いたまま読まれない依頼は stale_minutes を過ぎた
   assert.deepEqual([open.length, open[0].message_id, open[0].state], [1, m.id, "pending"]);
   assert.equal((await reply(TOK.claude, c.job_id, "遅すぎた返信")).error, "job_cancelled");
   assert.equal((await read(TOK.claude, c.job_id)).error, "job_cancelled");
-  // 新しい依頼は、読まれていない最初の投稿から全部を渡す
+  // 新しい依頼は、取り消した依頼の範囲を送り直さない（前の文脈としてだけ添える）。その後の投稿を「まだ読んでいない投稿」として渡す
   const [c2] = await claimIn(room, ["claude"]);
-  assert.match(c2.body, /最初\n.*まだ古くない\n.*古くなった後の投稿$/);
+  assert.match(c2.body, /最初\n（ここから、まだ読んでいない投稿）\n.*まだ古くない\n.*古くなった後の投稿$/);
   // 時間は AI ごとに変えられる
   await setLimits("claude", 1000, 10000, 5);
   assert.equal((await db.setup.query("select stale_minutes from public.agent_limits where agent_key='claude'")).rows[0].stale_minutes, 5);
+});
+
+test("期限の既定は 15 分（ラバちゃんの返信は遅くて約2分）", async () => {
+  const fresh = await createTestDb();
+  try {
+    const rows = (await fresh.setup.query("select agent_key, stale_minutes from public.agent_limits order by agent_key")).rows;
+    assert.deepEqual(rows.map((r) => [r.agent_key, r.stale_minutes]), [["claude", 15], ["lava", 15]]);
+  } finally { await fresh.drop(); }
+});
+
+test("取り残さない（期限）: 届いたまま応答なし → その間に @AI → 期限後、新しい投稿なしで取り出しを呼ぶと届く", async () => {
+  const room = await newRoom();
+  await send(room, "@AI 最初の質問");
+  const [c] = await claimIn(room, ["claude"]);
+  await finish(c.job_id);
+  const m = await send(room, "@AI 待っている間の質問", f.authB);
+  assert.equal((await claimIn(room, ["claude"])).length, 0, "古くなる前は、動いている依頼があるので渡さない");
+  await db.setup.query("update public.agent_jobs set updated_at = now() - interval '16 minutes' where id=$1", [c.job_id]);
+  const got = await claimIn(room, ["claude"]);
+  assert.equal((await job(c.job_id)).state, "cancelled");
+  assert.equal(await lastEvent(c.job_id), "job_cancelled_stale");
+  assert.equal(got.length, 1, "新しい投稿なしでも、取り出しで続きの依頼が届く");
+  assert.equal(got[0].must_reply, true);
+  assert.equal((await job(got[0].job_id)).reply_to_id, m.id);
+  assert.match(got[0].body, /最初の質問\n（ここから、まだ読んでいない投稿）\nテストB: @AI 待っている間の質問$/, "取り消した依頼は送り直さない");
+  // 取り残しが無ければ、取り出しを何度呼んでも依頼は増えない
+  await finish(got[0].job_id);
+  await reply(TOK.claude, got[0].job_id, "おまたせ");
+  for (let i = 0; i < 3; i++) assert.equal((await claimIn(room, ["claude"])).length, 0);
+  assert.equal((await openJobs(room, f.pClaude)).length, 0);
+});
+
+test("取り残さない（届けの失敗）: 届け中に @AI が入り、届けが失敗 → 次の取り出しで届く。失敗した依頼そのものは送り直さず、失敗が続いても起動し続けない", async () => {
+  const room = await newRoom();
+  await send(room, "@AI 届かなかった質問");
+  const [c] = await claimIn(room, ["claude"]);
+  const m = await send(room, "@AI 届け中に来た質問", f.authB);
+  assert.equal(await finish(c.job_id, "delivery_failed_http"), "failed");
+  const waiting = await openJobs(room, f.pClaude);
+  assert.deepEqual([waiting.length, waiting[0]?.message_id, waiting[0]?.state], [1, m.id, "pending"], "失敗の記録の時点で、続きの依頼ができている");
+  const got = await claimIn(room, ["claude"]);
+  assert.equal(got.length, 1);
+  assert.equal((await job(got[0].job_id)).reply_to_id, m.id);
+  assert.match(got[0].body, /届かなかった質問\n（ここから、まだ読んでいない投稿）\nテストB: @AI 届け中に来た質問$/);
+  // これも失敗。その後に投稿が無ければ、何度取り出しても新しい依頼は作らない（失敗した依頼の送り直しなし・無限に起動しない）
+  assert.equal(await finish(got[0].job_id, "delivery_failed_network"), "failed");
+  for (let i = 0; i < 3; i++) assert.equal((await claimIn(room, ["claude"])).length, 0);
+  assert.equal((await openJobs(room, f.pClaude)).length, 0);
+  assert.equal((await jobsIn(room, f.pClaude)).length, 2);
+  // 失敗の後に投稿があれば、それだけが次の依頼になる
+  await send(room, "@AI その後の質問");
+  const [c3] = await claimIn(room, ["claude"]);
+  assert.match(c3.body, /（ここから、まだ読んでいない投稿）\nテストA: @AI その後の質問$/);
+});
+
+test("取り残さない（届けの失敗・まとめ待ち無し）: 失敗した依頼の範囲より前の投稿だけなら、続きの依頼は作らない", async () => {
+  const room = await newRoom("all");
+  await send(room, "会話1");
+  const [c] = await claimIn(room, ["lava"]);
+  assert.equal(await finish(c.job_id, "delivery_unknown"), "failed");
+  assert.equal((await openJobs(room, f.pLava)).length, 0);
+  assert.equal((await claimIn(room, ["lava"])).length, 0);
 });
 
 // ======================================================================== 取消・長さ
@@ -418,7 +480,7 @@ assert.equal(a.length + b.length, 1, `上限 1 なのに ${a.length + b.length} 
 
 test("同時: 読んだ・返信・投稿・取り出しを同時に繰り返してもデッドロックせず、部屋 × AI の動いている依頼は最後まで1件以下", async () => {
   const room = await newRoom("all");
-  const lanes = await Promise.all(Array.from({ length: 5 }, () => db.connect()));
+  const lanes = await Promise.all(Array.from({ length: 6 }, () => db.connect()));
   const errors = [];
   const runLane = async (fn) => { for (let i = 0; i < 10; i++) { try { await fn(i); } catch (e) { errors.push(e); } } };
   const latest = async (agent) => (await db.setup.query("select id from public.agent_jobs where room_id=$1 and agent_id=$2 order by created_at desc limit 1", [room, agent])).rows[0]?.id;
@@ -426,7 +488,8 @@ test("同時: 読んだ・返信・投稿・取り出しを同時に繰り返し
     await Promise.all([
       runLane((i) => send(room, `投稿 ${i}`, f.authA, lanes[0])),
       runLane((i) => send(room, i % 3 ? `会話 ${i}` : `@AI 合図 ${i}`, f.authB, lanes[1])),
-      runLane(() => claim(["lava", "claude"], 50, lanes[2]).then(async (got) => { for (const g of got) await svc("select public.agent_finish_delivery($1,'delivered',200)", [g.job_id], lanes[2]); })),
+      runLane((i) => claim(["lava", "claude"], 50, lanes[2]).then(async (got) => { for (const g of got) await svc("select public.agent_finish_delivery($1,$2,200)", [g.job_id, i % 4 === 3 ? "delivery_failed_http" : "delivered"], lanes[2]); })),
+      runLane(() => lanes[5].query("update public.agent_jobs set updated_at = now() - interval '1 day' where room_id=$1 and state in ('delivering','delivered')", [room])),
       runLane(async () => { const id = await latest(f.pClaude); if (id) await read(TOK.claude, id, lanes[3]).then(() => reply(TOK.claude, id, "同時の返信", lanes[3])); }),
       runLane(async () => { const id = await latest(f.pLava); if (id) await read(TOK.lava, id, lanes[4]); }),
     ]);

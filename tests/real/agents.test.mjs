@@ -5,7 +5,7 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { randomUUID } from "node:crypto";
-import { setAgentEnabled, setAgentRoom, setAgentToken } from "../../scripts/admin-lib.mjs";
+import { setAgentEnabled, setAgentRoom, setAgentRoomMode, setAgentToken } from "../../scripts/admin-lib.mjs";
 import { dispatchOnce, supabaseQueue, targetsFromEnv } from "../../lib/agent-dispatch.ts";
 import { adminClient, anonClient, closeAll, invitedActive, makeRoom, signedIn, sql, waitForRealtimePartition } from "./helpers.mjs";
 
@@ -58,8 +58,9 @@ test("実PostgREST: 合図つきの投稿1件 → 2人の AI に1回ずつ届き
   const byAgent = Object.fromEntries(received.map((r) => [r.json.agent, r]));
   assert.deepEqual(Object.keys(byAgent).sort(), ["claude", "lava"]);
   for (const r of received) {
-    assert.deepEqual(Object.keys(r.json).sort(), ["agent", "body", "job_id", "type"], "渡すのはジョブID・AI の名前・本文だけ");
-    assert.equal(r.json.body, "@AI 架空の質問（実PostgREST）");
+    assert.deepEqual(Object.keys(r.json).sort(), ["agent", "body", "job_id", "must_reply", "type"], "渡すのはジョブID・AI の名前・本文（会話）・返信が必要かだけ");
+    assert.equal(r.json.body, "（ここから、まだ読んでいない投稿）\np4b-kenji: @AI 架空の質問（実PostgREST）", "本文は送った人の名前つきの会話");
+    assert.equal(r.json.must_reply, true, "合図つきは返信が必要");
   }
   assert.equal(byAgent.lava.auth, "Bearer hook-l");
 
@@ -93,7 +94,7 @@ test("実PostgREST: 合図の無い投稿・有効にしていない部屋では
 
 test("実PostgREST: anon・ログイン中の人は AI の表を読めず、管理・取り出しの関数も呼べない（ホスト版と同じ既定権限で）", async () => {
   for (const c of [anonClient(), k.client]) {
-    for (const t of ["agent_jobs", "agent_events", "agent_connections", "agent_room_settings"]) {
+    for (const t of ["agent_jobs", "agent_events", "agent_connections", "agent_room_settings", "agent_limits"]) {
       const r = await c.from(t).select("*").limit(1);
       assert.ok(r.error, `${t} が読めてしまう`);
     }
@@ -102,4 +103,63 @@ test("実PostgREST: anon・ログイン中の人は AI の表を読めず、管�
     }
   }
   assert.ok((await k.client.rpc("agent_reply", { p_token: tokens.lava, p_job_id: randomUUID(), p_body: "x" })).error, "ログイン中の人は返信の入口を呼べない");
+  assert.ok((await k.client.rpc("agent_read", { p_token: tokens.lava, p_job_id: randomUUID() })).error, "ログイン中の人は「読んだ」の入口を呼べない");
+  for (const c of [anonClient(), k.client]) {
+    assert.ok((await c.rpc("admin_set_agent_room_mode", { p_room_id: R.room.id, p_mode: "all" })).error, "参加のしかたは管理用キーだけ");
+    assert.ok((await c.rpc("admin_set_agent_limits", { p_agent_key: "lava", p_per_hour: 999, p_per_day: 999, p_stale_minutes: null })).error, "上限は管理用キーだけ");
+  }
+});
+
+test("実PostgREST: room_agents はログイン中の、その部屋の人だけ。返すのは参加者ID と AI の名前だけ", async () => {
+  const mine = await k.client.rpc("room_agents", { p_room_id: R.room.id });
+  assert.ok(!mine.error, mine.error?.message);
+  assert.deepEqual(mine.data.map((r) => [r.participant_id, r.agent_key]).sort(), [[claude().id, "claude"], [lava().id, "lava"]].sort());
+  assert.deepEqual(Object.keys(mine.data[0]).sort(), ["agent_key", "participant_id"]);
+  const stranger = await other.person.client.rpc("room_agents", { p_room_id: R.room.id });
+  assert.deepEqual(stranger.error ? [] : stranger.data, [], "ほかの部屋の人には見えない");
+  assert.ok((await anonClient().rpc("room_agents", { p_room_id: R.room.id })).error, "ログインしていなければ呼べない");
+});
+
+test("実PostgREST: 全部の投稿の部屋 → 合図なしでも2人に届く（返信は任意）。agent_read で既読だけ付き、そのあと1回だけ返信できる", async () => {
+  await setAgentRoomMode(admin, R.room.id, "all");
+  try {
+    const sent = await k.client.rpc("send_message", { p_room_id: R.room.id, p_client_message_id: randomUUID(), p_body: "架空の会話（全部の投稿）" });
+    assert.ok(!sent.error, sent.error?.message);
+    const from = received.length;
+    const s1 = await dispatch();
+    assert.equal(s1.claimed, 2); assert.equal(s1.outcomes.delivered, 2);
+    const got = Object.fromEntries(received.slice(from).map((r) => [r.json.agent, r.json]));
+    assert.deepEqual(Object.keys(got).sort(), ["claude", "lava"]);
+    for (const j of Object.values(got)) {
+      assert.equal(j.must_reply, false, "合図なしは返信が任意");
+      assert.match(j.body, /p4b-kenji: 架空の会話（全部の投稿）$/);
+      assert.doesNotMatch(j.body, /（ここから、まだ読んでいない投稿）[\s\S]*@AI 架空の質問/, "読んだ（返信した）範囲は、まだ読んでいない投稿として渡さない");
+    }
+    const lastSeq = (await db.query("select last_seq from public.rooms where id=$1", [R.room.id])).rows[0].last_seq;
+    const readSeq = async (p) => (await db.query("select last_read_seq from public.room_read_state where room_id=$1 and participant_id=$2", [R.room.id, p])).rows[0]?.last_read_seq;
+    // 偽・別の AI のトークンでは既読にならない
+    assert.equal((await anonClient().rpc("agent_read", { p_token: "x".repeat(40), p_job_id: got.lava.job_id })).data.error, "unauthorized");
+    assert.equal((await anonClient().rpc("agent_read", { p_token: tokens.claude, p_job_id: got.lava.job_id })).data.error, "job_not_found");
+    const r1 = await anonClient().rpc("agent_read", { p_token: tokens.lava, p_job_id: got.lava.job_id });
+    assert.ok(!r1.error, r1.error?.message);
+    assert.deepEqual([r1.data.ok, r1.data.must_reply, r1.data.duplicate], [true, false, false]);
+    assert.equal(String(await readSeq(lava().id)), String(lastSeq), "ラバちゃんの既読が、渡した範囲の終わりまで進む");
+    assert.equal((await anonClient().rpc("agent_read", { p_token: tokens.lava, p_job_id: got.lava.job_id })).data.duplicate, true);
+    // 人の画面から AI の既読の位置が見える（既読の色のもと）
+    const { data: rs, error } = await k.client.from("room_read_state").select("participant_id, last_read_seq").eq("room_id", R.room.id).eq("participant_id", lava().id);
+    assert.ok(!error, error?.message);
+    assert.equal(String(rs[0]?.last_read_seq), String(lastSeq));
+    // 読んだだけで終わった依頼にも、1回だけ返信できる
+    const rr = await aiReply(tokens.lava, got.lava.job_id, "読んだあとの架空の返信");
+    assert.ok(!rr.error && rr.data.ok, JSON.stringify(rr));
+    assert.equal((await aiReply(tokens.lava, got.lava.job_id, "2回目")).data.duplicate, true);
+    // Claude 役は返信だけ（読んだの入口を呼ばなくても、返信で既読が進む）
+    const rc = await aiReply(tokens.claude, got.claude.job_id, "Claude 役の架空の返信（全部の投稿）");
+    assert.ok(!rc.error && rc.data.ok, JSON.stringify(rc));
+    assert.equal(String(await readSeq(claude().id)), String(lastSeq));
+    // AI の返信からは次が起きない
+    assert.equal((await dispatch()).claimed, 0);
+  } finally {
+    await setAgentRoomMode(admin, R.room.id, "signal");
+  }
 });

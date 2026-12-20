@@ -57,14 +57,14 @@ test("setAgentRoomMode / setAgentLimits: 値の形は DB に送る前に確か�
   const calls = [];
   const fake = {
     rpc: async (fn, args) => { calls.push([fn, args]); return { data: args.p_mode ?? null, error: null }; },
-    from: () => ({ select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: { per_hour: 12, per_day: 50, stale_minutes: 60 }, error: null }) }) }) }),
+    from: () => ({ select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: { per_hour: 12, per_day: 50, stale_minutes: 15 }, error: null }) }) }) }),
   };
   await assert.rejects(setAgentRoomMode(fake, "r", "sometimes"), /signal.*all/);
   assert.equal(await setAgentRoomMode(fake, "r", "all"), "all");
   await assert.rejects(setAgentLimits(fake, "gemini", { perHour: 1 }), /lava か claude/);
   await assert.rejects(setAgentLimits(fake, "lava", { perHour: "-1" }), /0 以上の整数/);
   await assert.rejects(setAgentLimits(fake, "lava", { perDay: "1.5" }), /0 以上の整数/);
-  assert.deepEqual(await setAgentLimits(fake, "lava", { perHour: "6" }), { agentKey: "lava", perHour: 6, perDay: 50, staleMinutes: 60 });
-  assert.deepEqual(calls.at(-1), ["admin_set_agent_limits", { p_agent_key: "lava", p_per_hour: 6, p_per_day: 50, p_stale_minutes: 60 }]);
+  assert.deepEqual(await setAgentLimits(fake, "lava", { perHour: "6" }), { agentKey: "lava", perHour: 6, perDay: 50, staleMinutes: 15 });
+  assert.deepEqual(calls.at(-1), ["admin_set_agent_limits", { p_agent_key: "lava", p_per_hour: 6, p_per_day: 50, p_stale_minutes: 15 }]);
   assert.deepEqual(calls[0], ["admin_set_agent_room_mode", { p_room_id: "r", p_mode: "all" }]);
 });

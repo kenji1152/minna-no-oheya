@@ -8,13 +8,18 @@
 --    依頼の範囲（どこからどこまでの会話を渡すか）は、取り出す瞬間に決める（pending の間に来た投稿も自然に入る）。
 --  * 上限は AI ごとに DB で守る（agent_limits。1時間・1日の取り出し回数）。超えた依頼は捨てずに pending のまま待ち、
 --    空いたら、そのときの最新の会話をまとめて渡す。値は管理関数で変えられる。
---  * 届いたまま読まれない依頼は、決めた時間（stale_minutes）を過ぎたら、次の投稿のときに取り消す（部屋が止まらない）。
+--  * 届いたまま読まれない依頼は、決めた時間（stale_minutes。既定 15 分）を過ぎたら、次の投稿か次の取り出しのときに取り消す（部屋が止まらない）。
+--  * 取り残さない: 取り消し・届けの失敗のあとは、その依頼の範囲より後の「きっかけになる投稿」だけで続きの依頼を作る。
+--    取り出し（agent_claim_jobs）のたびにも探すので、新しい投稿が無くても届く。失敗した依頼そのものは送り直さない
+--    （範囲は前の文脈としてだけ添える）。新しい投稿が無ければ依頼は増えないので、失敗が続いても起動し続けない。
 --  * AI の投稿は文脈として渡すが、AI の投稿で AI を起こさない（連鎖なし。依頼を作るのは人の本文投稿だけ）。
 --  * 既読は、AI が実際に受け取って処理したとき（agent_read / agent_reply を呼んだとき）だけ進める。届けた・200 が返っただけでは進めない。
 --  * 合図（@AI）を含む依頼は返信が必要（must_reply）。読んだだけでは終わらず、返信が来るか期限切れまで「動いている依頼」のまま。
 --  * 1つの依頼に返信は1つまで（今までどおり client_message_id = 依頼ID の一意制約）。取り消された投稿への返信は今までどおり拒否。
 --  * ロックの順番: 投稿（send_message）は 部屋の行 → （依頼の行は skip locked で触るだけ）。
 --    agent_read / agent_reply は 依頼 → 部屋の行 → AI の接続・部屋のスイッチ・所属（共有）→ 元の投稿（共有）。
+--    agent_finish_delivery は 依頼 → 部屋の行。agent_claim_jobs は 依頼（skip locked）→ 部屋の行。
+--    依頼の行を待つ（skip locked でない）のは、その依頼の行から始める処理だけなので輪にならない。
 --    投稿の側は、ほかが持っている依頼の行を待たない（skip locked）ので輪にならない。
 
 -- ---------------------------------------------------------------- 部屋の「参加のしかた」
@@ -32,8 +37,8 @@ create table public.agent_limits (
 -- ラバちゃん: 待ち受けの 1時間 12件・Apps Script の 1日 50通。Claude: ルーティンの API 起動は 1時間 30回が上限で、
 -- 実輝さんのプランの枠も使うので、余裕を残して 1時間 20回・1日 100回（値は admin_set_agent_limits で変えられる）。
 insert into public.agent_limits (agent_key, per_hour, per_day, stale_minutes) values
-  ('lava', 12, 50, 60),
-  ('claude', 20, 100, 60);
+  ('lava', 12, 50, 15),
+  ('claude', 20, 100, 15);
 alter table public.agent_limits enable row level security;
 revoke all on public.agent_limits from public, anon, authenticated, service_role;
 grant select on public.agent_limits to service_role;
@@ -110,7 +115,17 @@ language sql immutable set search_path = '' as $$
      and (p_mode = 'all' or public.agent_signal(p_body))
 $$;
 
--- 続きの依頼: 動いている依頼が無く、AI がまだ読んでいない「きっかけになる投稿」があれば、pending を1つ作る。
+-- AI に渡し終えた位置: 既読の位置と、終わった依頼（読んだ・返信・失敗・取り消し）の範囲の終わりの大きいほう。
+-- 失敗・取り消しの依頼の範囲は、もう一度「まだ読んでいない投稿」としては渡さない（送り直さない）。
+create function public.agent_seen_seq(p_room uuid, p_agent uuid) returns bigint
+language sql stable security definer set search_path = '' as $$
+  select greatest(
+    coalesce((select max(s.last_read_seq) from public.room_read_state s where s.room_id = p_room and s.participant_id = p_agent), 0),
+    coalesce((select max(j.to_seq) from public.agent_jobs j
+              where j.room_id = p_room and j.agent_id = p_agent and j.state in ('read', 'replied', 'failed', 'cancelled')), 0))
+$$;
+
+-- 続きの依頼: 動いている依頼が無く、AI に渡し終えた位置より後に「きっかけになる投稿」があれば、pending を1つ作る。
 -- 呼ぶ側が部屋の行のロックを持っていること（投稿・ほかの続きの依頼と直列になる）。
 create function public.agent_wake_next(p_room uuid, p_agent uuid) returns uuid
 language plpgsql security definer set search_path = '' as $$
@@ -121,7 +136,7 @@ begin
   if not exists (select 1 from public.agent_connections c where c.participant_id = p_agent and c.enabled) then return null; end if;
   if not exists (select 1 from public.room_members m where m.room_id = p_room and m.participant_id = p_agent and m.state = 'active') then return null; end if;
   if public.agent_has_open_job(p_room, p_agent) then return null; end if;
-  select coalesce(max(s.last_read_seq), 0) into v_read from public.room_read_state s where s.room_id = p_room and s.participant_id = p_agent;
+  v_read := public.agent_seen_seq(p_room, p_agent);
   select m.id into v_msg
     from public.messages m join public.participants p on p.id = m.sender_id
     where m.room_id = p_room and m.seq > v_read and public.agent_wakes(v_mode, m.kind, m.body, m.deleted_at, p.kind)
@@ -217,7 +232,7 @@ begin
   -- 部屋の行のロック（send_message がすでに持っている。直接の INSERT でも、依頼づくりを部屋ごとに直列にする）
   perform 1 from public.rooms r where r.id = new.room_id for update;
   for c in
-    select cn.participant_id, cn.agent_key, coalesce(l.stale_minutes, 60) as stale_minutes
+    select cn.participant_id, cn.agent_key, coalesce(l.stale_minutes, 15) as stale_minutes
     from public.agent_connections cn
     join public.participants p on p.id = cn.participant_id and p.kind = 'agent'
     join public.room_members m on m.participant_id = cn.participant_id and m.room_id = new.room_id and m.state = 'active'
@@ -244,7 +259,7 @@ end $$;
 -- ---------------------------------------------------------------- 取り出し（service_role 専用。lib/agent-dispatch.ts）
 -- 返り値に must_reply（返信が必要か）を足すため、同じ名前・同じ引数で作り直す（返り値の形が変わるので drop → create）。
 -- 取り出しは1つずつ直列（上限の数え方がずれないように）。上限を超えた AI の依頼は pending のまま残す（捨てない）。
--- 範囲はここで決める: AI の既読の位置より後 〜 部屋の最新。返信先は、最新の合図つき（あれば必ず返信）か、最新の人の本文投稿。
+-- 範囲はここで決める: AI に渡し終えた位置（agent_seen_seq）より後 〜 部屋の最新。返信先は、最新の合図つき（あれば必ず返信）か、最新の人の本文投稿。
 drop function public.agent_claim_jobs(text[], integer);
 create function public.agent_claim_jobs(p_agent_keys text[], p_limit int default 10)
 returns table (job_id uuid, agent_key text, body text, must_reply boolean)
@@ -262,6 +277,41 @@ declare
 begin
   if p_limit is null or p_limit < 1 or p_limit > 50 then raise exception 'limit must be 1..50' using errcode = '22023'; end if;
   perform pg_advisory_xact_lock(hashtextextended('minna.agent_claim_jobs', 0));
+
+  -- 1) 古くなった動いている依頼（届いたまま・届け中のまま stale_minutes を過ぎた）を取り消す。
+  --    ほかの処理（返信・既読・届けの記録）が持っている依頼は待たずに飛ばす（skip locked: まだ古くない扱い）。
+  for r in
+    select j.id, j.room_id, j.agent_id
+    from public.agent_jobs j
+    join public.agent_connections c on c.participant_id = j.agent_id
+    left join public.agent_limits l on l.agent_key = c.agent_key
+    where j.state in ('delivering', 'delivered') and c.agent_key = any (coalesce(p_agent_keys, '{}'))
+      and j.updated_at < now() - make_interval(mins => coalesce(l.stale_minutes, 15))
+    order by j.created_at
+    for update of j skip locked
+  loop
+    update public.agent_jobs set state = 'cancelled', updated_at = now() where id = r.id;
+    perform public.agent_log('job_cancelled_stale', r.room_id, r.agent_id, r.id);
+  end loop;
+
+  -- 2) 取り残された「きっかけになる投稿」（取り消し・届けの失敗のあとに入った投稿）から、続きの依頼を作る。
+  --    部屋の最新が渡し終えた位置より先のときだけ、部屋の行をロックして確かめる（投稿・ほかの続きの依頼と直列）。
+  for r in
+    select s.room_id, c.participant_id as agent_id
+    from public.agent_room_settings s
+    join public.rooms rm on rm.id = s.room_id
+    join public.room_members m on m.room_id = s.room_id and m.state = 'active'
+    join public.agent_connections c on c.participant_id = m.participant_id and c.enabled
+    where s.enabled and c.agent_key = any (coalesce(p_agent_keys, '{}'))
+      and not public.agent_has_open_job(s.room_id, c.participant_id)
+      and rm.last_seq > public.agent_seen_seq(s.room_id, c.participant_id)
+    order by s.room_id, c.participant_id
+  loop
+    perform 1 from public.rooms x where x.id = r.room_id for update;
+    perform public.agent_wake_next(r.room_id, r.agent_id);
+  end loop;
+
+  -- 3) 取り出し
   for r in
     select j.id, j.room_id, j.agent_id, c.agent_key as key, s.mode,
            coalesce(l.per_hour, 0) as per_hour, coalesce(l.per_day, 0) as per_day
@@ -282,7 +332,7 @@ begin
       where x.agent_id = r.agent_id and x.claimed_at > now() - interval '1 day';
     continue when v_hour >= r.per_hour or v_day >= r.per_day;
 
-    select coalesce(max(rs.last_read_seq), 0) into v_from from public.room_read_state rs where rs.room_id = r.room_id and rs.participant_id = r.agent_id;
+    v_from := public.agent_seen_seq(r.room_id, r.agent_id);
     select rm.last_seq into v_to from public.rooms rm where rm.id = r.room_id;
     v_anchor := null; v_must := false;
     select m.id into v_anchor
@@ -315,6 +365,7 @@ begin
 end $$;
 
 -- 届けた結果の記録（0004 の置き換え）。届け中のときだけ状態を変える。
+-- 届けが失敗したら、その依頼は送り直さず、届け中に入った投稿があれば続きの依頼を作る（依頼 → 部屋の行の順でロック）。
 -- 届けの結果が記録される前に AI が読んだ・返信した・期限切れで取り消された依頼は、状態を変えず記録だけ残す（例外にしない）。
 create or replace function public.agent_finish_delivery(p_job_id uuid, p_outcome text, p_http_status int default null) returns text
 language plpgsql security definer set search_path = '' as $$
@@ -331,6 +382,12 @@ begin
           delivered_at = case when p_outcome = 'delivered' then now() else delivered_at end,
           updated_at = now()
       where id = v_job.id returning * into v_job;
+    if v_job.state = 'failed' then
+      perform 1 from public.rooms r where r.id = v_job.room_id for update;
+      perform public.agent_log(p_outcome, v_job.room_id, v_job.agent_id, v_job.id, p_http_status);
+      perform public.agent_wake_next(v_job.room_id, v_job.agent_id);
+      return v_job.state;
+    end if;
   elsif v_job.state = 'pending' then
     raise exception 'job is pending, not delivering' using errcode = '42501';
   end if;
@@ -539,7 +596,7 @@ language plpgsql security definer set search_path = '' as $$
 begin
   if p_agent_key is null or p_agent_key not in ('lava', 'claude') then raise exception 'agent_key must be lava or claude' using errcode = '22023'; end if;
   insert into public.agent_limits as l (agent_key, per_hour, per_day, stale_minutes)
-  values (p_agent_key, p_per_hour, p_per_day, coalesce(p_stale_minutes, 60))
+  values (p_agent_key, p_per_hour, p_per_day, coalesce(p_stale_minutes, 15))
   on conflict (agent_key) do update
     set per_hour = excluded.per_hour, per_day = excluded.per_day,
         stale_minutes = coalesce(p_stale_minutes, l.stale_minutes), updated_at = now();
@@ -555,6 +612,7 @@ begin
     'public.agent_has_open_job(uuid,uuid)',
     'public.agent_wakes(text,text,text,timestamp with time zone,text)',
     'public.agent_wake_next(uuid,uuid)',
+    'public.agent_seen_seq(uuid,uuid)',
     'public.agent_conversation(uuid,bigint,bigint)',
     'public.agent_line(text,text,text,text,integer)',
     'public.enqueue_agent_jobs()',
