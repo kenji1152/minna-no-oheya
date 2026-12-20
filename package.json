@@ -30,14 +30,16 @@
     "admin:cloud": "node --env-file=.env.cloud.local scripts/admin.mjs",
     "test:cloud": "node --env-file-if-exists=.env.cloud.local --test --test-concurrency=1 \"tests/cloud/*.test.mjs\"",
     "test:cloud:rehearsal": "node scripts/cloud-rehearsal.mjs",
-    "agent:dispatch": "node scripts/agent-dispatch.mjs"
+    "agent:dispatch": "node scripts/agent-dispatch.mjs",
+    "push:keys": "node scripts/push-keys.mjs"
   },
   "dependencies": {
     "@supabase/ssr": "0.12.7",
     "@supabase/supabase-js": "2.120.1",
     "next": "16.5.1",
     "react": "19.3.1",
-    "react-dom": "19.3.1"
+    "react-dom": "19.3.1",
+    "web-push": "4.0.0"
   },
   "devDependencies": {
     "@types/node": "22.20.8",

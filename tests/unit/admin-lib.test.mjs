@@ -68,3 +68,19 @@ test("setAgentRoomMode / setAgentLimits: 値の形は DB に送る前に確か�
   assert.deepEqual(calls.at(-1), ["admin_set_agent_limits", { p_agent_key: "lava", p_per_hour: 6, p_per_day: 50, p_stale_minutes: 15 }]);
   assert.deepEqual(calls[0], ["admin_set_agent_room_mode", { p_room_id: "r", p_mode: "all" }]);
 });
+
+// 作業票 #17・PR B: 通知の入口を DB から起こす設定（管理接続は代役）
+test("setPushHook: https の URL と 32 文字以上の合言葉だけ。--off は両方 null。合言葉は画面に返さない", async () => {
+  const { setPushHook } = await import("../../scripts/admin-lib.mjs");
+  const calls = [];
+  const fake = { rpc: async (fn, args) => { calls.push([fn, args]); return { data: null, error: null }; } };
+  const secret = "s".repeat(40);
+  await assert.rejects(setPushHook(fake, { url: "http://app.example.test/api/push/hook", secret }), /https/);
+  await assert.rejects(setPushHook(fake, { url: "https://app.example.test/api/push/hook", secret: "short" }), /32 文字以上/);
+  await assert.rejects(setPushHook(fake, { url: "https://app.example.test/other", secret }), /\/api\/push\/hook/);
+  assert.deepEqual(await setPushHook(fake, { url: "https://app.example.test/api/push/hook", secret }), { on: true });
+  assert.deepEqual(calls.at(-1), ["admin_set_push_hook", { p_url: "https://app.example.test/api/push/hook", p_secret: secret }]);
+  assert.deepEqual(await setPushHook(fake, { off: true }), { on: false });
+  assert.deepEqual(calls.at(-1), ["admin_set_push_hook", { p_url: null, p_secret: null }]);
+  assert.equal(calls.length, 2, "形の悪い値は DB に送らない");
+});

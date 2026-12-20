@@ -26,6 +26,7 @@ button { font: inherit; }
 .chat-head { padding: calc(env(safe-area-inset-top) + 8px) 14px 8px; border-bottom: 1px solid var(--line); background: var(--bg); display: flex; align-items: center; gap: 8px; }
 .chat-head h1 { font-size: 17px; margin: 0; flex: 1; }
 .chat-head .link { background: none; border: 0; color: var(--muted); font-size: 13px; padding: 6px; }
+.chat-head .push-note { color: var(--muted); font-size: 12px; }
 .members { display: flex; gap: 12px; padding: 8px 14px; overflow-x: auto; border-bottom: 1px solid var(--line); font-size: 12px; }
 .member { display: grid; justify-items: center; gap: 2px; min-width: 56px; }
 .member small { color: var(--muted); font-size: 10px; }
