@@ -65,14 +65,18 @@ export async function serviceKeyCheck(admin) {
  * 各ロールの表の実効権限（マイグレーションが作る表だけ。人が管理画面で作った表は見ない）。
  * since: その権限を付けるマイグレーションの版。まだ適用していなければ「DB更新で付く」として SKIP にする。
  */
-const T = { r1: "20261215000001", r2: "20261216000002", g: "20261216000003", p3a: "20261217000001", p3b: "20261217000002" };
-export const MANAGED_TABLES = { participants: T.r1, rooms: T.r1, room_members: T.r1, messages: T.r1, invitations: "20261216000001", access_audit: "20261216000001", room_author_profiles: T.r2, room_read_state: T.p3a, image_purge_queue: T.p3b };
+const T = { r1: "20261215000001", r2: "20261216000002", g: "20261216000003", p3a: "20261217000001", p3b: "20261217000002", p4b: "20261217000004" };
+export const MANAGED_TABLES = { participants: T.r1, rooms: T.r1, room_members: T.r1, messages: T.r1, invitations: "20261216000001", access_audit: "20261216000001", room_author_profiles: T.r2, room_read_state: T.p3a, image_purge_queue: T.p3b,
+  agent_room_settings: T.p4b, agent_connections: T.p4b, agent_jobs: T.p4b, agent_events: T.p4b };
 export const REQUIRED_PRIVILEGES = [
   // 管理スクリプト・検証テスト（scripts/admin-lib.mjs・cloud-seed.mjs）
   ["service_role", "rooms", "SELECT", T.g], ["service_role", "rooms", "INSERT", T.g],
   ["service_role", "participants", "SELECT", T.g], ["service_role", "participants", "INSERT", T.g],
   ["service_role", "room_members", "SELECT", T.g], ["service_role", "room_members", "INSERT", T.g],
   ["service_role", "invitations", "SELECT", T.g], ["service_role", "messages", "SELECT", T.g],
+  // AI の返信（フェーズ4B）: 状態の確認だけ。書き換えは関数経由
+  ["service_role", "agent_room_settings", "SELECT", T.p4b], ["service_role", "agent_jobs", "SELECT", T.p4b],
+  ["service_role", "agent_events", "SELECT", T.p4b], ["service_role", "agent_connections", "SELECT", T.p4b],
   // アプリ（ログイン中の人。行は RLS で絞る。participants は列単位）
   ["authenticated", "rooms", "SELECT", T.r1], ["authenticated", "room_members", "SELECT", T.r1], ["authenticated", "messages", "SELECT", T.r1],
   ["authenticated", "participants", "SELECT", T.r1], ["authenticated", "room_author_profiles", "SELECT", T.r2],

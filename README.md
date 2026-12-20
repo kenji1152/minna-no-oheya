@@ -87,6 +87,10 @@ npm run test:cloud              # 検証用プロジェクトに対するアク�
 npm run test:cloud:rehearsal    # 要Docker。同じ手順を隔離ローカルの実Supabase部品で通す（実クラウドの代わりにはならない）
 ```
 
+## AI の返信（フェーズ4B・作業票 #13）
+
+検証用に明示的に有効にした部屋だけで、人が `@AI …` と送った投稿に、ラバちゃんと Claude がそれぞれ本人名義で1回ずつ返信できる仕組み（DB の決まり・届ける処理・返信の入口）。既定は無効。**本人接続は未確認**（テストは模擬）。設計・管理コマンド・止め方は [docs/design.md §15](docs/design.md)、クラウドへの適用は [docs/cloud-verification.md §10](docs/cloud-verification.md)。
+
 ## バージョン固定の方針
 
 - `package.json` の依存はすべて範囲指定なしの完全一致（`^` `~` なし）。

@@ -2,10 +2,14 @@ import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
 import { supabaseEnv } from "./lib/supabase/env";
 
+// ログインなしで開けるのは、ラバちゃん用の返信の入口（GET。ジョブごとの鍵で確かめる）の、このパスちょうどだけ（docs/design.md §15.7）。
+export const PUBLIC_EXACT_PATHS: readonly string[] = ["/api/agent-reply/lava"];
+
 // 認証ゲート。ログインしていないリクエストは /login へ。環境変数が無いときも同じ（閉じたまま）。
 // ここは入口の1枚目。データの本当の拒否はDBのRLS（supabase/migrations）が行う。
 export async function proxy(request: NextRequest) {
   const { pathname } = request.nextUrl;
+  if (PUBLIC_EXACT_PATHS.includes(pathname)) return NextResponse.next({ request });
   const isLogin = pathname === "/login";
   const env = supabaseEnv();
 

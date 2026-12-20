@@ -8,6 +8,7 @@ import { MSG_COLS } from "@/lib/columns";
 import { STAMPS, stampOf } from "@/lib/stamps";
 import { checkImage, classifyImageError, downloadImageFresh, IMAGE_BUCKET, IMAGE_ERROR_TEXT, imagePath, uploadImageNoStore, type ImageFetch } from "@/lib/image";
 import { canRetract, idsToRefresh, mergeQuoteCache, trackInflight, type InflightMap, pickQuoteSource, quotePreview, RETRACTED_TEXT } from "@/lib/quote";
+import { hasAgentSignal } from "@/lib/agent-signal";
 import { firstUnreadSeq, mergeReads, othersReadSeq, readTarget, showRead } from "@/lib/read-state";
 
 export type Person = { id: string; kind: "human" | "agent"; display_name: string; avatar_key: string; status: string; former?: boolean };
@@ -169,6 +170,9 @@ export function Chat(props: {
             : await supabase.rpc("send_message", { p_room_id: room.id, p_client_message_id: cmid, p_body: out.body, p_reply_to_id: out.replyToId ?? null });
           if (error?.code === "42501") void verifyAccess(); // 権限がない（無効化など）: 画面を閉じる判断へ
           if (error || !data) throw error ?? new Error("empty");
+          // 合図つきの本文（フェーズ4B）: AI に届ける処理を1回起こす。結果は待たない・失敗しても送信には影響しない
+          // （届けるかどうかは DB が決める。設定の無い環境では何もしない）。
+          if (out.kind === "text" && hasAgentSignal(out.body)) void fetch("/api/agent-dispatch", { method: "POST" }).catch(() => {});
           return data as Msg;
         },
         fetchAfter: async (after) => {

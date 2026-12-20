@@ -29,7 +29,8 @@
     "cloud:seed": "node --env-file-if-exists=.env.cloud.local scripts/cloud-seed.mjs",
     "admin:cloud": "node --env-file=.env.cloud.local scripts/admin.mjs",
     "test:cloud": "node --env-file-if-exists=.env.cloud.local --test --test-concurrency=1 \"tests/cloud/*.test.mjs\"",
-    "test:cloud:rehearsal": "node scripts/cloud-rehearsal.mjs"
+    "test:cloud:rehearsal": "node scripts/cloud-rehearsal.mjs",
+    "agent:dispatch": "node scripts/agent-dispatch.mjs"
   },
   "dependencies": {
     "@supabase/ssr": "0.12.7",

@@ -6,6 +6,7 @@
 //  - 途中で失敗したら、未許可のまま止まる（アクセスは「有効化」まで開かない）。再実行しても二重登録・権限昇格しない。
 //  - 出力・ログは 時刻・内部ID・変更種別 だけ。メール・パスワード・鍵・本文は出さない。
 import { createClient } from "@supabase/supabase-js";
+import { lavaReplyUrl, usableToken } from "../lib/agent-reply-link.ts";
 
 export const LOCAL_URL = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?\/?$/;
 // 架空の招待先だけ許可する（実在の人のメールを誤って入れない）。予約済みドメイン（RFC 2606）のみ。
@@ -138,3 +139,48 @@ const pick = (i) => ({ invitationId: i.id, participantId: i.participant_id, stat
 
 import { randomBytes } from "node:crypto";
 const randomPassword = () => randomBytes(18).toString("base64url");
+
+// ---------------------------------------------------------------- フェーズ4B: AI の返信（docs/design.md §15）
+import { createHash } from "node:crypto";
+
+/** AI ごとの返信用トークンを作る。平文は呼び出し側に渡すだけで、DB には SHA-256 のハッシュだけを送る。作り直すと古いトークンは使えない。 */
+export async function setAgentToken(admin, participantId, agentKey, tokenSink) {
+  if (!["lava", "claude"].includes(agentKey)) throw new Error("--agent は lava か claude です");
+  const token = `minna_agent_${randomBytes(32).toString("base64url")}`;
+  const hash = createHash("sha256").update(token, "utf8").digest("hex");
+  must(await admin.rpc("admin_set_agent_token", { p_participant_id: participantId, p_agent_key: agentKey, p_token_hash: `\\x${hash}` }), "トークンの設定");
+  await tokenSink?.({ participantId, agentKey, token });
+  return { participantId, agentKey };
+}
+export async function setAgentEnabled(admin, participantId, enabled) {
+  return must(await admin.rpc("admin_set_agent_enabled", { p_participant_id: participantId, p_enabled: enabled }), "AI のスイッチ");
+}
+export async function setAgentRoom(admin, roomId, enabled) {
+  return must(await admin.rpc("admin_set_agent_room", { p_room_id: roomId, p_enabled: enabled }), "部屋のスイッチ");
+}
+export async function setAgentMemberState(admin, roomId, participantId, state) {
+  return must(await admin.rpc("admin_set_agent_member_state", { p_room_id: roomId, p_participant_id: participantId, p_state: state }), "AI の出入り");
+}
+/**
+ * ラバちゃん用の返信の入口の URL（body なし。docs/design.md §15.7）を作る。ラバちゃん宛てのジョブにだけ作る。
+ * URL には job_id とジョブごとの鍵だけが載る（返信用トークンは載らない）。呼び出し側は URL を画面に出さずファイルへ保存する。
+ */
+export async function lavaReplyLink(admin, jobId, base, token) {
+  const t = usableToken(token);
+  if (!t) throw new Error("ラバちゃんの返信用トークンがありません（agent-token --agent lava で作るか、AGENT_LAVA_REPLY_TOKEN を設定）");
+  const b = new URL(base);
+  if (!(b.protocol === "https:" || (b.protocol === "http:" && ["localhost", "127.0.0.1"].includes(b.hostname)))) throw new Error("--base は https（ローカルは http://localhost）にしてください");
+  const job = must(await admin.from("agent_jobs").select("id, agent_id, state").eq("id", jobId).maybeSingle(), "ジョブ");
+  if (!job) throw new Error("ジョブがありません");
+  const conn = must(await admin.from("agent_connections").select("agent_key").eq("participant_id", job.agent_id).maybeSingle(), "AI の接続");
+  if (conn?.agent_key !== "lava") throw new Error("このジョブはラバちゃん宛てではありません");
+  return { url: lavaReplyUrl(b.origin, t, job.id), jobId: job.id, state: job.state };
+}
+/** AI の返信の状態（内部ID・状態・件数だけ。本文・トークンは出さない）。 */
+export async function agentStatus(admin, roomId) {
+  const room = must(await admin.from("agent_room_settings").select("enabled").eq("room_id", roomId).maybeSingle(), "部屋のスイッチ");
+  const conns = must(await admin.from("agent_connections").select("participant_id, agent_key, enabled"), "AI の接続");
+  const jobs = must(await admin.from("agent_jobs").select("id, agent_id, message_id, state, attempts, created_at").eq("room_id", roomId).order("created_at"), "ジョブ");
+  const events = must(await admin.from("agent_events").select("at, kind, agent_id, job_id, http_status").or(`room_id.eq.${roomId},room_id.is.null`).order("id", { ascending: false }).limit(50), "記録");
+  return { roomEnabled: !!room?.enabled, connections: conns, jobs, events };
+}

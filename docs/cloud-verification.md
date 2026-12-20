@@ -201,7 +201,7 @@ npm run test:cloud:rehearsal   # 要 Docker。隔離ローカルの実Supabase�
 
 ## 8. やらないこと（このフェーズ）
 
-新規有料契約・一般公開・自己登録・既存データの移行・本番デプロイ・既存の非公開環境や履歴への適用・マージ。AI参加（#13）・Gemini（#14）・ファイル添付と動画（#11）・画像や動画の自動生成は含めない。
+新規有料契約・一般公開・自己登録・既存データの移行・本番デプロイ・既存の非公開環境や履歴への適用・マージ。AI参加（#13。手順は docs/design.md §15・下の §10）・Gemini（#14）・ファイル添付と動画（#11）・画像や動画の自動生成は含めない。
 
 ## 9. 未確認（このPRの時点）
 
@@ -214,3 +214,30 @@ npm run test:cloud:rehearsal   # 要 Docker。隔離ローカルの実Supabase�
 - HTTPS ホストでのビルド・実行（ホスト未決定）。ホスト側の閲覧保護とホーム画面アプリの相性
 - iPhone 実機（条件1）・24時間の連続稼働
 - Supabase の DB 用 CA 証明書での TLS 検証、Session pooler 経由での `db-update`（どちらも未実施）
+
+## 10. フェーズ4B（#13）の追加: AI の返信の検証部屋
+
+`20261217000004_phase4b_agent_replies.sql` は「追加だけ」（新しい4つの表・関数・トリガー。既存の部屋は無効のまま）。§4 と同じ道具で、最後の1本として流す。
+
+```bash
+npm run cloud:preflight                                    # 7本目まで適用済みで NG が無いこと
+npm run db:status                                          # pending=20261217000004 だけであること
+npm run db:update -- apply --confirm <ref> --through 20261217000004
+npm run db:update -- apply --confirm <ref>                 # 二度目は「未適用はありません」
+npm run cloud:preflight                                    # agent_* の表: anon・ログイン中の人は権限なし、管理用キーは参照だけ
+```
+
+その後（本人接続を試すとき。人の作業）は docs/design.md §15.4・§15.5 と PR の本文の手順。届け先・管理用キーをホストに入れるのは、本番設定の変更なのでケンジの承認後。
+
+### 10.1 0005: AI の返信と停止・退室の競合の修正（PR #16 への Codex P2）
+
+`20261217000005_phase4b_agent_reply_locks.sql` は `agent_reply` の置き換えだけ（表・権限は変わらない。0004 は書き換えない）。0004 まで適用済みの DB に、最後の1本として流す。
+
+```bash
+npm run db:status                                          # pending=20261217000005 だけであること
+npm run db:update -- apply --confirm <ref> --through 20261217000005
+npm run db:update -- apply --confirm <ref>                 # 二度目は「未適用はありません」
+npm run cloud:preflight                                    # NG が無いこと
+```
+
+適用は人の作業（ケンジの承認後）。適用中でも、返信・送信は止めなくてよい（関数の置き換えは1トランザクションで、前後どちらかの版で動く）。
