@@ -28,3 +28,25 @@ test("ログ行は 時刻・変更種別・内部ID だけ。空の値は出さ�
   const line = logLine("activated", { invitation: "i-1", participant: "p-1", note: "", skip: undefined });
   assert.match(line, /^\d{4}-\d\d-\d\dT[\d:.]+Z activated invitation=i-1 participant=p-1$/);
 });
+
+// フェーズ4B §15.7: 管理コマンド agent-reply-url の中身（lavaReplyLink）。管理接続は代役。
+test("lavaReplyLink: ラバちゃん宛てのジョブにだけ、job と key だけの URL を作る（トークン・body は載らない）", async () => {
+  const { lavaReplyLink } = await import("../../scripts/admin-lib.mjs");
+  const { jobKey } = await import("../../lib/agent-reply-link.ts");
+  const TOKEN = `minna_agent_${"u".repeat(40)}`;
+  const JOB = "11111111-2222-4333-8444-555555555555";
+  const fakeAdmin = (agentKey, job = { id: JOB, agent_id: "p-agent", state: "pending" }) => ({
+    from: (table) => ({ select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: table === "agent_jobs" ? job : { agent_key: agentKey }, error: null }) }) }) }),
+  });
+  const r = await lavaReplyLink(fakeAdmin("lava"), JOB, "https://example.invalid/some/path?x=1", TOKEN);
+  const u = new URL(r.url);
+  assert.equal(u.origin + u.pathname, "https://example.invalid/api/agent-reply/lava");
+  assert.deepEqual([...u.searchParams.keys()].sort(), ["job", "key"]);
+  assert.equal(u.searchParams.get("key"), jobKey(TOKEN, JOB));
+  assert.ok(!r.url.includes(TOKEN));
+  await assert.rejects(lavaReplyLink(fakeAdmin("claude"), JOB, "https://example.invalid", TOKEN), /ラバちゃん宛てではありません/);
+  await assert.rejects(lavaReplyLink(fakeAdmin("lava", null), JOB, "https://example.invalid", TOKEN), /ジョブがありません/);
+  await assert.rejects(lavaReplyLink(fakeAdmin("lava"), JOB, "http://example.invalid", TOKEN), /https/);
+  await assert.rejects(lavaReplyLink(fakeAdmin("lava"), JOB, "https://example.invalid", "なし"), /トークンがありません/);
+  assert.ok((await lavaReplyLink(fakeAdmin("lava"), JOB, "http://localhost:3000", TOKEN)).url.startsWith("http://localhost:3000/"));
+});

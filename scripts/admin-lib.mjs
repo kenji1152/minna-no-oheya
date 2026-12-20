@@ -6,6 +6,7 @@
 //  - 途中で失敗したら、未許可のまま止まる（アクセスは「有効化」まで開かない）。再実行しても二重登録・権限昇格しない。
 //  - 出力・ログは 時刻・内部ID・変更種別 だけ。メール・パスワード・鍵・本文は出さない。
 import { createClient } from "@supabase/supabase-js";
+import { lavaReplyUrl, usableToken } from "../lib/agent-reply-link.ts";
 
 export const LOCAL_URL = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?\/?$/;
 // 架空の招待先だけ許可する（実在の人のメールを誤って入れない）。予約済みドメイン（RFC 2606）のみ。
@@ -159,6 +160,21 @@ export async function setAgentRoom(admin, roomId, enabled) {
 }
 export async function setAgentMemberState(admin, roomId, participantId, state) {
   return must(await admin.rpc("admin_set_agent_member_state", { p_room_id: roomId, p_participant_id: participantId, p_state: state }), "AI の出入り");
+}
+/**
+ * ラバちゃん用の返信の入口の URL（body なし。docs/design.md §15.7）を作る。ラバちゃん宛てのジョブにだけ作る。
+ * URL には job_id とジョブごとの鍵だけが載る（返信用トークンは載らない）。呼び出し側は URL を画面に出さずファイルへ保存する。
+ */
+export async function lavaReplyLink(admin, jobId, base, token) {
+  const t = usableToken(token);
+  if (!t) throw new Error("ラバちゃんの返信用トークンがありません（agent-token --agent lava で作るか、AGENT_LAVA_REPLY_TOKEN を設定）");
+  const b = new URL(base);
+  if (!(b.protocol === "https:" || (b.protocol === "http:" && ["localhost", "127.0.0.1"].includes(b.hostname)))) throw new Error("--base は https（ローカルは http://localhost）にしてください");
+  const job = must(await admin.from("agent_jobs").select("id, agent_id, state").eq("id", jobId).maybeSingle(), "ジョブ");
+  if (!job) throw new Error("ジョブがありません");
+  const conn = must(await admin.from("agent_connections").select("agent_key").eq("participant_id", job.agent_id).maybeSingle(), "AI の接続");
+  if (conn?.agent_key !== "lava") throw new Error("このジョブはラバちゃん宛てではありません");
+  return { url: lavaReplyUrl(b.origin, t, job.id), jobId: job.id, state: job.state };
 }
 /** AI の返信の状態（内部ID・状態・件数だけ。本文・トークンは出さない）。 */
 export async function agentStatus(admin, roomId) {

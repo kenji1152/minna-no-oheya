@@ -14,9 +14,11 @@
 //   agent-room   --room <uuid> --on | --off                    部屋ごとのスイッチ（既定は無効）
 //   agent-member --room <uuid> --participant <AIのID> --state active|left|revoked   AI の退室・無効化・戻す
 //   agent-status --room <uuid>                                 スイッチ・ジョブ・記録（内部IDと状態だけ）
+//   agent-reply-url --job <ジョブID> --base <アプリのURL>     ラバちゃん用の返信の入口の URL（body なし・§15.7）を .local/agent-reply-urls/ にだけ保存
+//                       トークンは AGENT_LAVA_REPLY_TOKEN、無ければ agent-token で保存したファイルから読む。URL・鍵は画面に出さない
 // 出力は 時刻・内部ID・変更種別 だけ。メール・パスワード・鍵は出さない（新規アカウントの初期パスワードは .local/test-accounts.txt に権限600で保存）。
-import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
-import { agentStatus, setAgentEnabled, setAgentMemberState, setAgentRoom, setAgentToken } from "./admin-lib.mjs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { agentStatus, lavaReplyLink, setAgentEnabled, setAgentMemberState, setAgentRoom, setAgentToken } from "./admin-lib.mjs";
 import { activateInvitation, cleanupMember, createAdmin, deactivateMember, expireStale, inviteHuman, listState, logLine, reactivateMember, revokeInvitation } from "./admin-lib.mjs";
 
 const [cmd, ...rest] = process.argv.slice(2);
@@ -86,8 +88,18 @@ try {
     for (const c of s.connections) console.log(`agent participant=${c.participant_id} key=${c.agent_key} enabled=${c.enabled}`);
     for (const j of s.jobs) console.log(`job=${j.id} agent=${j.agent_id} message=${j.message_id} state=${j.state} attempts=${j.attempts} at=${j.created_at}`);
     for (const e of s.events) console.log(`event at=${e.at} kind=${e.kind} agent=${e.agent_id ?? "-"} job=${e.job_id ?? "-"}${e.http_status ? ` http=${e.http_status}` : ""}`);
+  } else if (cmd === "agent-reply-url") {
+    need("job", "base");
+    const cloud = !!process.env.CLOUD_VERIFY_PROJECT_REF;
+    const tokenFile = `${cloud ? ".local/agent-tokens-cloud" : ".local/agent-tokens"}/lava.txt`;
+    const token = process.env.AGENT_LAVA_REPLY_TOKEN || (existsSync(tokenFile) ? readFileSync(tokenFile, "utf8") : "");
+    const r = await lavaReplyLink(admin, opt.job, opt.base, token);
+    const dir = cloud ? ".local/agent-reply-urls-cloud" : ".local/agent-reply-urls";
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    writeFileSync(`${dir}/${r.jobId}.txt`, `${r.url}\n`, { mode: 0o600 });
+    console.log(logLine("agent_reply_url_saved", { job: r.jobId, state: r.state, saved_to: `${dir}/${r.jobId}.txt` }));
   } else {
-    console.error("使い方: invite | activate | revoke | deactivate | reactivate | expire-stale | cleanup | status | agent-token | agent-on | agent-off | agent-room | agent-member | agent-status（先頭のコメント参照）");
+    console.error("使い方: invite | activate | revoke | deactivate | reactivate | expire-stale | cleanup | status | agent-token | agent-on | agent-off | agent-room | agent-member | agent-status | agent-reply-url（先頭のコメント参照）");
     process.exit(2);
   }
 } catch (e) {
