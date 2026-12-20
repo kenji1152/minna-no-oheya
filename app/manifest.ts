@@ -4,7 +4,7 @@ import type { MetadataRoute } from "next";
 export default function manifest(): MetadataRoute.Manifest {
   return {
     name: "みんなのお部屋",
-    short_name: "お部屋",
+    short_name: "みんなのお部屋",
     description: "招待された人だけの、非公開のお部屋",
     start_url: "/",
     scope: "/",
