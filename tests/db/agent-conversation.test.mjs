@@ -525,3 +525,56 @@ test("[upgrade] 0005 までの DB に足しても、適用前の依頼（投稿1
   } finally { await up.drop(); }
 });
 
+test("[upgrade] 0005 までに同じ部屋 × AI の依頼が複数残っていても、二重に渡さない（1つにまとめ、ほかは取り消す）", async () => {
+  const up = await createTestDb({ migrateThrough: "20261217000005" });
+  try {
+    const g = await seedFixture(up);
+    const s = (sql, p = []) => asUser(up.setup, { role: "service_role" }, (c) => c.query(sql, p));
+    await s("select public.admin_set_agent_token($1,'claude',$2)", [g.pClaude, hashHex(TOK.claude)]);
+    await s("select public.admin_set_agent_enabled($1,true)", [g.pClaude]);
+    await s("select public.admin_set_agent_room($1,true)", [g.roomA]);
+    const post = (body) => asUser(up.setup, { sub: g.authA }, (c) => c.query("select * from public.send_message($1,$2,$3,null)", [g.roomA, randomUUID(), body]).then((r) => r.rows[0]));
+    // 0004 の形: 合図つきの投稿1件ごとに依頼が1つ。1件目は適用前に取り出して届けた（返信待ち）、残り2件は pending のまま
+    const m1 = await post("@AI 適用前の1");
+    const j1 = (await s("select * from public.agent_claim_jobs(array['claude'], 1)")).rows[0].job_id;
+    await s("select public.agent_finish_delivery($1,'delivered',200)", [j1]);
+    await post("@AI 適用前の2");
+    const m3 = await post("@AI 適用前の3");
+    const MIG = new URL("../../supabase/migrations/", import.meta.url);
+    for (const file of readdirSync(MIG).filter((x) => x.endsWith(".sql") && x.slice(0, 14) > "20261217000005").sort()) await up.setup.query(readFileSync(new URL(file, MIG), "utf8"));
+
+    // 届いたまま返信待ちの依頼があるので、残りの pending は渡さない。pending どうしは新しい1つにまとめる
+    assert.deepEqual((await s("select * from public.agent_claim_jobs(array['claude'], 10)")).rows, []);
+    const st = (await up.setup.query("select state, count(*)::int n from public.agent_jobs where room_id=$1 group by 1 order by 1", [g.roomA])).rows;
+    assert.deepEqual(st.map((r) => [r.state, r.n]), [["cancelled", 1], ["delivered", 1], ["pending", 1]]);
+    assert.equal((await up.setup.query("select count(*)::int n from public.agent_events where kind='job_merged'")).rows[0].n, 1);
+    assert.deepEqual((await s("select * from public.agent_claim_jobs(array['claude'], 10)")).rows, [], "何度呼んでも渡さない");
+    // 返信が来たら、その後の投稿（2・3）を1つの続きの依頼で渡す（返信先は最新の合図つき）
+    const rp = await asUser(up.setup, { role: "anon" }, (c) => c.query("select public.agent_reply($1,$2,'適用前の1への返信') as r", [TOK.claude, j1]).then((r) => r.rows[0].r));
+    assert.equal(rp.ok, true);
+    const got = (await s("select * from public.agent_claim_jobs(array['claude'], 10)")).rows;
+    assert.equal(got.length, 1);
+    assert.match(got[0].body, /（ここから、まだ読んでいない投稿）\nテストA: @AI 適用前の2\nテストA: @AI 適用前の3\nClaude（AI）: 適用前の1への返信$/);
+    assert.equal((await up.setup.query("select reply_to_id from public.agent_jobs where id=$1", [got[0].job_id])).rows[0].reply_to_id, m3.id);
+    assert.ok(m1.id);
+  } finally { await up.drop(); }
+});
+
+test("[upgrade] 0005 までに pending だけが複数残っていても、取り出しで渡すのは1つだけ", async () => {
+  const up = await createTestDb({ migrateThrough: "20261217000005" });
+  try {
+    const g = await seedFixture(up);
+    const s = (sql, p = []) => asUser(up.setup, { role: "service_role" }, (c) => c.query(sql, p));
+    await s("select public.admin_set_agent_token($1,'claude',$2)", [g.pClaude, hashHex(TOK.claude)]);
+    await s("select public.admin_set_agent_enabled($1,true)", [g.pClaude]);
+    await s("select public.admin_set_agent_room($1,true)", [g.roomA]);
+    for (const b of ["@AI その1", "@AI その2", "@AI その3"]) await asUser(up.setup, { sub: g.authA }, (c) => c.query("select * from public.send_message($1,$2,$3,null)", [g.roomA, randomUUID(), b]));
+    const MIG = new URL("../../supabase/migrations/", import.meta.url);
+    for (const file of readdirSync(MIG).filter((x) => x.endsWith(".sql") && x.slice(0, 14) > "20261217000005").sort()) await up.setup.query(readFileSync(new URL(file, MIG), "utf8"));
+    const got = (await s("select * from public.agent_claim_jobs(array['claude'], 10)")).rows;
+    assert.equal(got.length, 1, "同じ会話を別の依頼IDで何度も渡さない");
+    assert.match(got[0].body, /その1\n.*その2\n.*その3$/);
+    assert.equal((await up.setup.query("select count(*)::int n from public.agent_jobs where room_id=$1 and state='cancelled'", [g.roomA])).rows[0].n, 2);
+  } finally { await up.drop(); }
+});
+
