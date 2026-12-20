@@ -2,6 +2,8 @@
   --bg: #f7f3ee; --ink: #2b2723; --muted: #8a8279; --line: #e4ddd3;
   --me: #bfe6a8; --other: #ffffff; --accent: #3f7f5f; --danger: #b3402f;
   --vh: 100dvh;
+  /* 既読の色（作業票 #17）。背景 --bg に対して 4.5:1 以上（tests/unit/read-colors.test.ts で確かめる） */
+  --read-human: #2b2723; --read-claude: #6a3d9a; --read-lava: #2f6b3a; --read-both: #b3261e;
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink);
@@ -51,7 +53,10 @@ button { font: inherit; }
 .count.over { color: var(--danger); }
 
 /* ---- フェーズ3: 既読・未読の区切り・引用・取消・スタンプ ---- */
-.meta .read { color: var(--accent); font-size: 10px; }
+.meta .read { color: var(--read-human); font-size: 10px; }
+.meta .read.claude { color: var(--read-claude); }
+.meta .read.lava { color: var(--read-lava); }
+.meta .read.both { color: var(--read-both); font-weight: 600; }
 .unread-divider { display: flex; align-items: center; gap: 8px; margin: 14px 4px 6px; color: var(--accent); font-size: 12px; }
 .unread-divider::before, .unread-divider::after { content: ""; flex: 1; height: 1px; background: var(--accent); opacity: .5; }
 .row.flash .bubble, .row.flash .stamp { animation: flash 1.3s ease-out; }

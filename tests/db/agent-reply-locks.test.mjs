@@ -7,7 +7,7 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
-import { createTestDb, asUser, seedFixture } from "./harness.mjs";
+import { createTestDb, asUser, seedFixture, ensureJob } from "./harness.mjs";
 
 const TOK = { lava: `minna_agent_${"l".repeat(40)}`, claude: `minna_agent_${"c".repeat(40)}` };
 const hashHex = (t) => `\\x${createHash("sha256").update(t, "utf8").digest("hex")}`;
@@ -46,7 +46,7 @@ function send(db, body, client = db.setup) {
 }
 const reply = (db, token, job, body, client = db.setup) =>
   asUser(client, { role: "anon" }, (c) => c.query("select public.agent_reply($1,$2,$3) as r", [token, job, body]).then((r) => r.rows[0].r));
-const jobFor = async (db, messageId, agent) => (await db.setup.query("select * from public.agent_jobs where message_id=$1 and agent_id=$2", [messageId, agent])).rows[0];
+const jobFor = (db, messageId, agent) => ensureJob(db.setup, messageId, agent);
 const replyCount = async (db, messageId) => (await db.setup.query("select count(*)::int n from public.messages where reply_to_id=$1", [messageId])).rows[0].n;
 const lastEvent = async (db, job) => (await db.setup.query("select kind from public.agent_events where job_id=$1 order by id desc limit 1", [job])).rows[0]?.kind;
 async function waitForLock(db, pid, what) {

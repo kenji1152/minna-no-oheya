@@ -47,3 +47,34 @@ export function mergeReads<T extends { participant_id: string; last_read_seq: nu
   }
   return [...byId.values()];
 }
+
+// ---------------------------------------------------------------- 既読の色（作業票 #17・docs/design.md §16.6）
+/** AI の参加者 → どの AI か（DB の room_agents が返す）。ここに無い参加者は人として扱う。 */
+export type AgentKeyOf = ReadonlyMap<string, "claude" | "lava">;
+/** 既読の色の種類: both＝二人の AI（赤）/ claude（紫）/ lava（緑）/ human＝人だけ（黒） */
+export type ReadKind = "both" | "claude" | "lava" | "human";
+export type ReadMark = { kind: ReadKind; label: string };
+
+/**
+ * 自分の投稿の既読の印。投稿ごとに「この投稿まで読んだ人（自分以外）」から決める。誰も読んでいなければ null。
+ *  - 二人の AI が読んだ → 赤 / Claude だけ → 紫 / ラバちゃんだけ → 緑 / 人だけ → 黒。人と AI の両方なら AI の色。
+ *  - 色だけに頼らない: label は読み上げ用の文（「Claude が既読」など）。
+ * 他人の投稿・取り消した投稿には出さない（今までの showRead と同じ）。
+ */
+export function readMark(m: ReadMsg, meId: string, states: readonly { participant_id: string; last_read_seq: number }[], agents: AgentKeyOf): ReadMark | null {
+  if (m.sender_id !== meId || m.deleted_at) return null;
+  let claude = false, lava = false, human = false;
+  for (const s of states) {
+    if (s.participant_id === meId || s.last_read_seq < m.seq) continue;
+    const k = agents.get(s.participant_id);
+    if (k === "claude") claude = true;
+    else if (k === "lava") lava = true;
+    else human = true;
+  }
+  const also = human ? "・メンバーも既読" : "";
+  if (claude && lava) return { kind: "both", label: `Claude とラバちゃんが既読${also}` };
+  if (claude) return { kind: "claude", label: `Claude が既読${also}` };
+  if (lava) return { kind: "lava", label: `ラバちゃんが既読${also}` };
+  if (human) return { kind: "human", label: "既読" };
+  return null;
+}

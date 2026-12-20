@@ -4,7 +4,7 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import { createTestDb, asUser, seedFixture } from "./harness.mjs";
+import { createTestDb, asUser, seedFixture, ensureJob } from "./harness.mjs";
 
 let db, f;
 const TOK = { lava: `minna_agent_${"l".repeat(40)}`, claude: `minna_agent_${"c".repeat(40)}` };
@@ -16,7 +16,10 @@ const send = (sub, room, body) =>
 const reply = (token, job, body, client = db.setup) =>
   asUser(client, { role: "anon" }, (c) => c.query("select public.agent_reply($1,$2,$3) as r", [token, job, body]).then((r) => r.rows[0].r));
 const jobsOf = (messageId) => db.setup.query("select * from public.agent_jobs where message_id=$1 order by agent_id", [messageId]).then((r) => r.rows);
-const jobFor = async (messageId, agent) => (await jobsOf(messageId)).find((j) => j.agent_id === agent);
+// 投稿 × AI のジョブ（無ければ 0004 の形で直接作る。harness.mjs の ensureJob の説明を参照）
+const jobFor = (messageId, agent) => ensureJob(db.setup, messageId, agent);
+// 部屋で動いている依頼を片付ける（テストのため管理接続で直接。次の合図つき投稿で、トリガーが新しい依頼を作れるようにする）
+const settle = (room) => db.setup.query("update public.agent_jobs set state='cancelled', updated_at=now() where room_id=$1 and state in ('pending','delivering','delivered')", [room]);
 const lastEvent = async (job) => (await db.setup.query("select kind from public.agent_events where job_id=$1 order by id desc limit 1", [job])).rows[0]?.kind;
 
 before(async () => {
@@ -154,6 +157,7 @@ test("退室・無効化・AI の停止・元の投稿の取消・期限切れ�
   // 退室中の AI にはジョブが作られない
   await svc("select public.admin_set_agent_member_state($1,$2,'left')", [f.roomA, f.pClaude]);
   try {
+    await settle(f.roomA);
     const m2 = await send(f.authA, f.roomA, "@AI 退室中");
     assert.deepEqual((await jobsOf(m2.id)).map((j) => j.agent_id), [f.pLava]);
   } finally { await svc("select public.admin_set_agent_member_state($1,$2,'active')", [f.roomA, f.pClaude]); }
@@ -162,24 +166,31 @@ test("退室・無効化・AI の停止・元の投稿の取消・期限切れ�
   assert.deepEqual(cols, ["agent_id", "at", "http_status", "id", "job_id", "kind", "room_id"]);
 });
 
-test("届ける処理: 届け先のある AI のジョブだけを1回だけ取り出し、本文だけを渡す。結果は種類つきで記録し、自動では送り直さない", async () => {
+test("届ける処理: 届け先のある AI の依頼だけを1回だけ取り出し、ジョブID・AI の名前・会話・返信が必要か、だけを渡す。結果は種類つきで記録し、自動では送り直さない", async () => {
+  await settle(f.roomA);
   const m = await send(f.authA, f.roomA, "@AI 届けの確認");
   const claim = (keys) => svc("select * from public.agent_claim_jobs($1, 50)", [keys]).then((r) => r.rows);
-  const got = (await claim(["claude"])).filter((x) => x.body === "@AI 届けの確認");
+  const jc = (await jobsOf(m.id)).find((j) => j.agent_id === f.pClaude);
+  assert.ok(jc, "合図つきの投稿で、動いている依頼の無い Claude に依頼ができる");
+  const got = (await claim(["claude"])).filter((x) => x.job_id === jc.id);
   assert.equal(got.length, 1);
-  assert.deepEqual(Object.keys(got[0]).sort(), ["agent_key", "body", "job_id"], "渡すのはジョブID・AI の名前・本文だけ");
+  assert.deepEqual(Object.keys(got[0]).sort(), ["agent_key", "body", "job_id", "must_reply"], "渡すのはジョブID・AI の名前・会話・返信が必要か、だけ");
   assert.equal(got[0].agent_key, "claude");
-  assert.equal((await claim(["claude"])).filter((x) => x.job_id === got[0].job_id).length, 0, "2回目は取り出されない");
+  assert.equal(got[0].must_reply, true, "合図つきを含むので返信が必要");
+  assert.match(got[0].body, /テストA: @AI 届けの確認$/, "会話の最後が対象の投稿（送った人の名前つき）");
+  assert.equal((await claim(["claude"])).filter((x) => x.job_id === jc.id).length, 0, "2回目は取り出されない");
   assert.equal((await jobFor(m.id, f.pLava)).state, "pending", "届け先の無い AI（ここではラバちゃん）には触らない");
-  assert.equal((await svc("select public.agent_finish_delivery($1,'delivery_unknown',null) as s", [got[0].job_id])).rows[0].s, "failed");
-  assert.equal(await lastEvent(got[0].job_id), "delivery_unknown");
-  assert.equal((await claim(["claude"])).filter((x) => x.job_id === got[0].job_id).length, 0, "失敗しても自動では送り直さない");
+  assert.equal((await svc("select public.agent_finish_delivery($1,'delivery_unknown',null) as s", [jc.id])).rows[0].s, "failed");
+  assert.equal(await lastEvent(jc.id), "delivery_unknown");
+  assert.equal((await claim(["claude"])).filter((x) => x.job_id === jc.id).length, 0, "失敗しても自動では送り直さない");
   // 届かなかったかもしれないが、AI が受け取っていれば返信はできる（1回だけ）
-  assert.equal((await reply(TOK.claude, got[0].job_id, "届いていました")).ok, true);
-  // 取り消された投稿のジョブは届けずに cancelled
+  assert.equal((await reply(TOK.claude, jc.id, "届いていました")).ok, true);
+  // 取り消された投稿だけが未読の依頼は、届けずに cancelled（それより前はラバちゃんが読んだことにしておく）
+  await settle(f.roomA);
+  await db.setup.query("select public.agent_advance_read($1,$2,(select last_seq from public.rooms where id=$1))", [f.roomA, f.pLava]);
   const m2 = await send(f.authB, f.roomA, "@AI 取り消す投稿");
   await asUser(db.setup, { sub: f.authB }, (c) => c.query("select public.retract_message($1,$2)", [f.roomA, m2.id]));
-  const j2 = await jobFor(m2.id, f.pLava);
+  const j2 = (await jobsOf(m2.id)).find((j) => j.agent_id === f.pLava);
   assert.equal((await claim(["lava"])).filter((x) => x.job_id === j2.id).length, 0, "取り消された投稿は届けない");
   assert.equal((await jobFor(m2.id, f.pLava)).state, "cancelled");
   assert.equal(await lastEvent(j2.id), "job_cancelled_target_gone");

@@ -4,7 +4,7 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import { createTestDb, asUser, seedFixture } from "./harness.mjs";
+import { createTestDb, asUser, seedFixture, ensureJob } from "./harness.mjs";
 import { handleLavaReply, jobKey } from "../../lib/agent-reply-link.ts";
 
 let db, f;
@@ -17,7 +17,7 @@ let rpcCalls = 0;
 // ルート（app/api/agent-reply/lava/route.ts）と同じく、anon として agent_reply を1回呼ぶ。
 const agentReply = (t, job, body) => { rpcCalls++; return asUser(db.setup, { role: "anon" }, (c) => c.query("select public.agent_reply($1,$2,$3) as r", [t, job, body]).then((r) => r.rows[0].r)); };
 const open = (q) => handleLavaReply(q, LAVA, agentReply);
-const lavaJob = async (messageId) => (await db.setup.query("select id from public.agent_jobs where message_id=$1 and agent_id=$2", [messageId, f.pLava])).rows[0].id;
+const lavaJob = async (messageId) => (await ensureJob(db.setup, messageId, f.pLava)).id;
 const replies = async (messageId) => (await db.setup.query("select sender_id, body from public.messages where reply_to_id=$1", [messageId])).rows;
 
 before(async () => {
@@ -79,4 +79,39 @@ test("返信用トークンが DB のものと違う（入れ替え後など）�
   const p = await handleLavaReply({ job, key: jobKey(old, job), body: "x" }, old, agentReply);
   assert.equal(p.status, 409);
   assert.equal((await replies(m.id)).length, 0);
+});
+
+// ---------------------------------------------------------------- 作業票 #17: 「読んだだけ」の URL（done=1 → agent_read）
+test("読んだだけ（done=1）: 本物の agent_read で既読だけが付き、返信は保存されない。返信が必要な依頼では返信を促す", async () => {
+  const room = f.roomB;
+  await db.setup.query("insert into public.room_members (room_id, participant_id) values ($1,$2),($1,$3)", [room, f.pA, f.pLava]);
+  await svc("select public.admin_set_agent_room($1,true)", [room]);
+  await svc("select public.admin_set_agent_room_mode($1,'all')", [room]);
+  const readOf = async () => Number((await db.setup.query("select coalesce(max(last_read_seq),0) as s from public.room_read_state where room_id=$1 and participant_id=$2", [room, f.pLava])).rows[0].s);
+  const sendB = (body) => asUser(db.setup, { sub: f.authA }, (c) => c.query("select * from public.send_message($1,$2,$3,null)", [room, randomUUID(), body]).then((r) => r.rows[0]));
+  const agentRead = (t, job) => asUser(db.setup, { role: "anon" }, (c) => c.query("select public.agent_read($1,$2) as r", [t, job]).then((r) => r.rows[0].r));
+  const claimLava = async () => {
+    const got = (await svc("select * from public.agent_claim_jobs(array['lava'], 50)")).rows;
+    const mine = (await db.setup.query("select id from public.agent_jobs where room_id=$1", [room])).rows.map((r) => r.id);
+    return got.filter((g) => mine.includes(g.job_id))[0];
+  };
+  const m1 = await sendB("合図なしの会話");
+  const c1 = await claimLava();
+  assert.equal(c1.must_reply, false);
+  const q = { job: c1.job_id, key: jobKey(LAVA, c1.job_id), body: null };
+  assert.equal((await handleLavaReply({ ...q, done: "" }, LAVA, agentReply, agentRead)).title, "まだ何も書き込んでいません");
+  assert.equal(await readOf(), 0, "値の無い done では既読にしない");
+  assert.equal((await handleLavaReply({ ...q, done: "1" }, LAVA, agentReply, agentRead)).title, "既読にしました");
+  assert.equal(await readOf(), Number(m1.seq));
+  assert.equal((await replies(m1.id)).length, 0, "返信は保存しない");
+  assert.equal((await handleLavaReply({ ...q, done: "1" }, LAVA, agentReply, agentRead)).title, "既読です");
+  // @AI つき → 読んだだけでは終わらない（返信を促す）。返信で終わる
+  const m2 = await sendB("@AI 質問です");
+  const c2 = await claimLava();
+  assert.equal(c2.must_reply, true);
+  const q2 = { job: c2.job_id, key: jobKey(LAVA, c2.job_id) };
+  assert.equal((await handleLavaReply({ ...q2, body: null, done: "1" }, LAVA, agentReply, agentRead)).title, "既読にしました（返信が必要です）");
+  assert.equal(await readOf(), Number(m2.seq));
+  assert.equal((await handleLavaReply({ ...q2, body: "答えです" }, LAVA, agentReply, agentRead)).title, "書き込みました");
+  assert.equal((await replies(m2.id)).length, 1);
 });
