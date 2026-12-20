@@ -50,3 +50,37 @@ test("lavaReplyLink: ラバちゃん宛てのジョブにだけ、job と key �
   await assert.rejects(lavaReplyLink(fakeAdmin("lava"), JOB, "https://example.invalid", "なし"), /トークンがありません/);
   assert.ok((await lavaReplyLink(fakeAdmin("lava"), JOB, "http://localhost:3000", TOKEN)).url.startsWith("http://localhost:3000/"));
 });
+
+// 作業票 #17: 部屋の参加のしかた・AI ごとの上限（管理接続は代役）
+test("setAgentRoomMode / setAgentLimits: 値の形は DB に送る前に確かめる。上限は指定しなかった値を今のまま残す", async () => {
+  const { setAgentRoomMode, setAgentLimits } = await import("../../scripts/admin-lib.mjs");
+  const calls = [];
+  const fake = {
+    rpc: async (fn, args) => { calls.push([fn, args]); return { data: args.p_mode ?? null, error: null }; },
+    from: () => ({ select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: { per_hour: 12, per_day: 50, stale_minutes: 15 }, error: null }) }) }) }),
+  };
+  await assert.rejects(setAgentRoomMode(fake, "r", "sometimes"), /signal.*all/);
+  assert.equal(await setAgentRoomMode(fake, "r", "all"), "all");
+  await assert.rejects(setAgentLimits(fake, "gemini", { perHour: 1 }), /lava か claude/);
+  await assert.rejects(setAgentLimits(fake, "lava", { perHour: "-1" }), /0 以上の整数/);
+  await assert.rejects(setAgentLimits(fake, "lava", { perDay: "1.5" }), /0 以上の整数/);
+  assert.deepEqual(await setAgentLimits(fake, "lava", { perHour: "6" }), { agentKey: "lava", perHour: 6, perDay: 50, staleMinutes: 15 });
+  assert.deepEqual(calls.at(-1), ["admin_set_agent_limits", { p_agent_key: "lava", p_per_hour: 6, p_per_day: 50, p_stale_minutes: 15 }]);
+  assert.deepEqual(calls[0], ["admin_set_agent_room_mode", { p_room_id: "r", p_mode: "all" }]);
+});
+
+// 作業票 #17・PR B: 通知の入口を DB から起こす設定（管理接続は代役）
+test("setPushHook: https の URL と 32 文字以上の合言葉だけ。--off は両方 null。合言葉は画面に返さない", async () => {
+  const { setPushHook } = await import("../../scripts/admin-lib.mjs");
+  const calls = [];
+  const fake = { rpc: async (fn, args) => { calls.push([fn, args]); return { data: null, error: null }; } };
+  const secret = "s".repeat(40);
+  await assert.rejects(setPushHook(fake, { url: "http://app.example.test/api/push/hook", secret }), /https/);
+  await assert.rejects(setPushHook(fake, { url: "https://app.example.test/api/push/hook", secret: "short" }), /32 文字以上/);
+  await assert.rejects(setPushHook(fake, { url: "https://app.example.test/other", secret }), /\/api\/push\/hook/);
+  assert.deepEqual(await setPushHook(fake, { url: "https://app.example.test/api/push/hook", secret }), { on: true });
+  assert.deepEqual(calls.at(-1), ["admin_set_push_hook", { p_url: "https://app.example.test/api/push/hook", p_secret: secret }]);
+  assert.deepEqual(await setPushHook(fake, { off: true }), { on: false });
+  assert.deepEqual(calls.at(-1), ["admin_set_push_hook", { p_url: null, p_secret: null }]);
+  assert.equal(calls.length, 2, "形の悪い値は DB に送らない");
+});

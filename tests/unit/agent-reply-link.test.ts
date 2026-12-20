@@ -3,7 +3,7 @@
 // 組み上がったアプリ（認証ゲート・ヘッダ）は tests/proxy/agent-reply-entry.test.mjs。
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { handleLavaReply, jobKey, keyMatches, lavaReplyUrl, renderPage, usableToken, PAGE_HEADERS, type AgentReplyResult } from "../../lib/agent-reply-link.ts";
+import { handleLavaReply, jobKey, keyMatches, lavaReadUrl, lavaReplyUrl, renderPage, usableToken, PAGE_HEADERS, type AgentReadResult, type AgentReplyResult } from "../../lib/agent-reply-link.ts";
 
 const TOKEN = "minna_agent_" + "t".repeat(40);
 const JOB = "11111111-2222-4333-8444-555555555555";
@@ -93,4 +93,50 @@ test("管理コマンド用の URL: job と key だけ（body なし・トーク
   assert.deepEqual([...u.searchParams.keys()].sort(), ["job", "key"]);
   assert.equal(u.searchParams.get("key"), jobKey(TOKEN, JOB));
   assert.ok(!u.toString().includes(TOKEN));
+});
+
+// ---------------------------------------------------------------- 作業票 #17: 「読んだだけ」（done=1）
+function fakeRead(result: AgentReadResult | Error = { ok: true, duplicate: false, must_reply: false }) {
+  const calls: [string, string][] = [];
+  return { calls, fn: async (t: string, j: string) => { calls.push([t, j]); if (result instanceof Error) throw result; return result; } };
+}
+
+test("読んだだけ: URL の最後が「&done=」のまま（値が空）なら何もしない。done=1 のときだけ agent_read を1回呼ぶ（返信は呼ばない）", async () => {
+  const key = jobKey(TOKEN, JOB);
+  const rep = fake(), rd = fakeRead();
+  const url = new URL(lavaReadUrl("https://room.example.invalid", TOKEN, JOB));
+  assert.equal(url.search.endsWith("&done="), true, "メールに載せる URL は値が空（先読み・リンク検査では既読にならない）");
+  for (const done of [null, "", "0", "yes", " "]) {
+    const p = await handleLavaReply({ job: JOB, key, body: null, done }, TOKEN, rep.fn, rd.fn);
+    assert.equal(p?.title, "まだ何も書き込んでいません", String(done));
+  }
+  assert.equal(rd.calls.length + rep.calls.length, 0);
+  const p = await handleLavaReply({ job: JOB, key, body: null, done: "1" }, TOKEN, rep.fn, rd.fn);
+  assert.deepEqual([p?.status, p?.title], [200, "既読にしました"]);
+  assert.deepEqual(rd.calls, [[TOKEN, JOB]]);
+  assert.equal(rep.calls.length, 0, "返信は書き込まない");
+  // 本文があれば返信（返信でも既読になる）。done は無視
+  await handleLavaReply({ job: JOB, key, body: "返信", done: "1" }, TOKEN, rep.fn, rd.fn);
+  assert.deepEqual([rep.calls.length, rd.calls.length], [1, 1]);
+  // 鍵が違えば、読んだだけも受け付けない
+  const bad = await handleLavaReply({ job: JOB, key: jobKey(TOKEN, OTHER), body: null, done: "1" }, TOKEN, rep.fn, rd.fn);
+  assert.equal(bad?.status, 403);
+  assert.equal(rd.calls.length, 1);
+});
+
+test("読んだだけの結果: 既読にした／もう読んだ／返信が必要（@AI つき）／受け付けられない／一時的な失敗。画面に鍵・トークンは載せない", async () => {
+  const key = jobKey(TOKEN, JOB);
+  const open = (r: AgentReadResult | Error) => handleLavaReply({ job: JOB, key, body: null, done: "1" }, TOKEN, fake().fn, fakeRead(r).fn);
+  assert.equal((await open({ ok: true, duplicate: true }))?.title, "既読です");
+  const must = await open({ ok: true, duplicate: false, must_reply: true });
+  assert.equal(must?.title, "既読にしました（返信が必要です）");
+  assert.match(must!.lines[0], /&body=/);
+  const gone = await open({ ok: false, error: "job_cancelled" });
+  assert.deepEqual([gone?.status, gone?.title], [409, "受け付けられません"]);
+  assert.equal((await open({ ok: false, error: "job_state" }))?.lines[0], "この依頼は、まだ届けていません。");
+  assert.equal((await open(new Error("network")))?.status, 503);
+  for (const r of [{ ok: true }, { ok: true, must_reply: true }, { ok: false, error: "expired" }] as AgentReadResult[]) {
+    const html = renderPage((await open(r))!);
+    assert.ok(!html.includes(TOKEN) && !html.includes(key));
+  }
 });

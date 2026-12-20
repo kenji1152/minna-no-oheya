@@ -1,7 +1,7 @@
 // フェーズ4B: 届ける処理（lib/agent-dispatch.ts）。外へは送らない（fetch は代役）。本人接続の確認ではない。
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { buildRequest, dispatchOnce, targetsFromEnv, type AgentKey, type Job, type Outcome } from "../../lib/agent-dispatch.ts";
+import { buildRequest, dispatchOnce, routineText, targetsFromEnv, type AgentKey, type Job, type Outcome } from "../../lib/agent-dispatch.ts";
 
 const job = (k: AgentKey, id = `job-${k}`): Job => ({ job_id: id, agent_key: k, body: "@AI 架空の質問" });
 function queue(jobs: Job[]) {
@@ -41,10 +41,30 @@ test("Claude のルーティン起動の形: POST /v1/claude_code/routines/{id}/
   assert.doesNotMatch(body.text, /SECRET_VALUE_123|https?:\/\//, "鍵・トークンの値・接続先の URL は入れない（返信の設定はルーティン側の環境に置く）");
 });
 
-test("webhook の形: ジョブID・AI の名前・本文だけ", () => {
+test("webhook の形: ジョブID・AI の名前・会話・返信が必要か、だけ（must_reply が無い古い DB の依頼は「必要」）", () => {
   const { url, init } = buildRequest({ kind: "webhook", url: "https://example.com/h", token: "T" }, job("lava", "J2"));
   assert.equal(url, "https://example.com/h");
-  assert.deepEqual(JSON.parse(String(init.body)), { type: "minna.agent_job", job_id: "J2", agent: "lava", body: "@AI 架空の質問" });
+  assert.deepEqual(JSON.parse(String(init.body)), { type: "minna.agent_job", job_id: "J2", agent: "lava", body: "@AI 架空の質問", must_reply: true });
+  const quiet = buildRequest({ kind: "webhook", url: "https://example.com/h" }, { ...job("lava", "J3"), must_reply: false });
+  assert.equal(JSON.parse(String(quiet.init.body)).must_reply, false);
+});
+
+test("Claude への文（作業票 #17）: 最初に「読んだ」（agent_read）を呼ぶ。返信が必要なら必ず1回、そうでなければ返すかを Claude が選ぶ。新しい設定の名前は増やさない", () => {
+  const must = routineText({ ...job("claude", "J9"), must_reply: true });
+  const free = routineText({ ...job("claude", "J9"), must_reply: false });
+  for (const t of [must, free]) {
+    assert.match(t, /agent_read/);
+    assert.match(t, /job_id: J9/);
+    assert.ok(t.indexOf("agent_read") < t.indexOf("2. "), "読んだ → 返信の順");
+    const names = [...new Set(t.match(/AGENT_[A-Z_]+/g))].sort();
+    assert.deepEqual(names, ["AGENT_REPLY_ANON_KEY", "AGENT_REPLY_TOKEN", "AGENT_REPLY_URL"], "ルーティンの環境の設定は今の3つだけ");
+    assert.doesNotMatch(t, /https?:\/\//);
+  }
+  assert.match(must, /must_reply: true/);
+  assert.match(must, /必須/);
+  assert.match(free, /must_reply: false/);
+  assert.match(free, /返信しないときは、読んだだけで終わり/);
+  assert.equal(routineText(job("claude")).includes("must_reply: true"), true, "must_reply の無い依頼は返信が必要として扱う");
 });
 
 test("結果の種類: 2xx は delivered、それ以外は delivery_failed_http（状態番号つき）、つながらない・時間切れは別の種類。設定のある AI だけ取り出す", async () => {
@@ -115,20 +135,27 @@ test("メールの設定: 4つ揃ったときだけ lava_mail。1つでも未設
   assert.ok(lavaMailFromEnv(mailEnv()));
 });
 
-test("メールの形: Apps Script へ POST。本文は 合言葉・job_id・投稿の本文・返信文なしの専用 URL だけ。返信用トークンは渡さない", () => {
+test("メールの形: Apps Script へ POST。本文は 合言葉・job_id・会話・返信文なしの専用 URL・返信が必要か だけ。返信用トークンは渡さない", () => {
   const t = targetsFromEnv(mailEnv()).lava!;
   const { url, init } = buildRequest(t, lavaJob());
   assert.equal(url, EXEC);
   assert.equal(init.method, "POST");
   assert.deepEqual(init.headers, { "content-type": "application/json" }, "合言葉はヘッダーに入れない（Apps Script は読めない）");
   const body = JSON.parse(String(init.body));
-  assert.deepEqual(Object.keys(body).sort(), ["body", "job_id", "reply_url", "secret"]);
+  assert.deepEqual(Object.keys(body).sort(), ["body", "job_id", "must_reply", "reply_url", "secret"]);
+  assert.equal(body.must_reply, true, "返信が必要な依頼には「読んだだけ」の URL を付けない");
   assert.equal(body.secret, MAIL_SECRET);
   assert.equal(body.job_id, LAVA_JOB);
   assert.equal(body.body, "@AI 架空の質問");
   assert.equal(body.reply_url, `https://room.example.invalid/api/agent-reply/lava?job=${LAVA_JOB}&key=${jobKey(REPLY_TOKEN, LAVA_JOB)}`);
   assert.ok(!String(init.body).includes(REPLY_TOKEN), "返信用トークンは渡さない");
   assert.ok(!url.includes(MAIL_SECRET), "合言葉は URL に載せない");
+  // 返信が要らない依頼: 「読んだだけ」の URL（専用 URL ＋ &done=。値は空のまま。ラバちゃんが 1 を足す）
+  const quiet = JSON.parse(String(buildRequest(t, { ...lavaJob(), must_reply: false }).init.body));
+  assert.deepEqual(Object.keys(quiet).sort(), ["body", "job_id", "must_reply", "read_url", "reply_url", "secret"]);
+  assert.equal(quiet.must_reply, false);
+  assert.equal(quiet.read_url, `${quiet.reply_url}&done=`);
+  assert.ok(!String(buildRequest(t, { ...lavaJob(), must_reply: false }).init.body).includes(REPLY_TOKEN));
 });
 
 test("302 を追い、最後の JSON が ok:true のときだけ delivered。転送先へは GET で、合言葉・本文を送り直さない", async () => {

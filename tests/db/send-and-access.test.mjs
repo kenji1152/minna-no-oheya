@@ -208,7 +208,7 @@ test("プロフィール: メンバーはname/avatar/statusを読めるが、aut
 
 test("全テーブルでRLSが有効", async () => {
   const { rows } = await db.setup.query("select relname, relrowsecurity from pg_class where relnamespace='public'::regnamespace and relkind='r'");
-  assert.deepEqual(rows.map((r) => r.relname).sort(), ["access_audit", "agent_connections", "agent_events", "agent_jobs", "agent_room_settings", "image_purge_queue", "invitations", "messages", "participants", "room_members", "room_read_state", "rooms"]);
+  assert.deepEqual(rows.map((r) => r.relname).sort(), ["access_audit", "agent_connections", "agent_events", "agent_jobs", "agent_limits", "agent_room_settings", "image_purge_queue", "invitations", "messages", "participants", "push_hook", "push_outbox", "push_subscriptions", "room_members", "room_read_state", "rooms"]);
   for (const r of rows) assert.equal(r.relrowsecurity, true, r.relname);
 });
 

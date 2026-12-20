@@ -146,6 +146,10 @@ export const PROBES = {
   "20261217000004": "select to_regclass('public.agent_jobs') is not null",
   // 0005 は agent_reply の置き換えだけ（表は増えない）。置き換え後の関数にある共有ロックを目印にする。
   "20261217000005": "select coalesce(position('for share of m' in pg_get_functiondef(to_regprocedure('public.agent_reply(text,uuid,text)'))) > 0, false)",
+  // 作業票 #17（@AI なしの会話参加・AI の既読）: 上限の表を目印にする
+  "20261220000001": "select to_regclass('public.agent_limits') is not null",
+  // 作業票 #17・PR B（通知）: 端末の登録の表を目印にする
+  "20261221000001": "select to_regclass('public.push_subscriptions') is not null",
 };
 
 const TRACK_DDL = `

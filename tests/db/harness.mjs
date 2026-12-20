@@ -100,3 +100,18 @@ export async function seedFixture(db) {
   await mem(f.roomB, f.pOther);
   return f;
 }
+
+/**
+ * 0004 の形のジョブ（投稿1件 × AI 1人）を用意する。無ければ直接作る（管理接続）。
+ * 作業票 #17（0006）からは、部屋 × AI で動いている依頼が1つまでになり、合図つきの投稿ごとにジョブができるとは限らない。
+ * 返信の入口（agent_reply）の守り（本人確認・停止・取消・競合）を投稿ごとに確かめる古いテストは、これでジョブを用意する。
+ * 依頼の作り方そのもの（まとめる・上限・連鎖なし）は tests/db/agent-conversation.test.mjs で確かめる。
+ */
+export async function ensureJob(client, messageId, agentId) {
+  const got = await client.query("select * from public.agent_jobs where message_id=$1 and agent_id=$2", [messageId, agentId]);
+  if (got.rows[0]) return got.rows[0];
+  const ins = await client.query(
+    "insert into public.agent_jobs (room_id, message_id, agent_id) select m.room_id, m.id, $2 from public.messages m where m.id=$1 returning *",
+    [messageId, agentId]);
+  return ins.rows[0];
+}

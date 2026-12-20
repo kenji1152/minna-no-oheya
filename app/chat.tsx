@@ -8,8 +8,9 @@ import { MSG_COLS } from "@/lib/columns";
 import { STAMPS, stampOf } from "@/lib/stamps";
 import { checkImage, classifyImageError, downloadImageFresh, IMAGE_BUCKET, IMAGE_ERROR_TEXT, imagePath, uploadImageNoStore, type ImageFetch } from "@/lib/image";
 import { canRetract, idsToRefresh, mergeQuoteCache, trackInflight, type InflightMap, pickQuoteSource, quotePreview, RETRACTED_TEXT } from "@/lib/quote";
-import { hasAgentSignal } from "@/lib/agent-signal";
-import { firstUnreadSeq, mergeReads, othersReadSeq, readTarget, showRead } from "@/lib/read-state";
+import { firstUnreadSeq, mergeReads, readMark, readTarget, type AgentKeyOf } from "@/lib/read-state";
+import { forgetPushDevice } from "@/lib/push-client";
+import { PushToggle } from "./push-toggle";
 
 export type Person = { id: string; kind: "human" | "agent"; display_name: string; avatar_key: string; status: string; former?: boolean };
 export type Msg = {
@@ -17,9 +18,13 @@ export type Msg = {
   kind: "text" | "stamp" | "image"; reply_to_id: string | null; deleted_at: string | null; image_path: string | null;
 };
 export type ReadRow = { participant_id: string; last_read_seq: number };
+export type AgentRow = { participant_id: string; agent_key: "claude" | "lava" };
 
 // 開いたままの画面が「権限を失ったこと」に気づくまでの上限の目安（表示中のみ。復帰・送信失敗・認証切れでは即時に確認する）。docs/design.md §12.7
 export const ACCESS_CHECK_MS = 10_000;
+// AI に届ける処理を起こす間隔（作業票 #17）: 続けて起こすのは 15 秒に1回まで。上限で待つ依頼のため、見えている間は 5 分ごと。
+const DISPATCH_GAP_MS = 15_000;
+const DISPATCH_POLL_MS = 5 * 60_000;
 const PALETTE = ["#d9822b", "#4a7fb5", "#8a5fb0", "#3f7f5f", "#b5503f", "#6b7b8c"];
 const colorOf = (key: string) => PALETTE[[...key].reduce((a, c) => a + c.charCodeAt(0), 0) % PALETTE.length];
 
@@ -67,6 +72,7 @@ export function Chat(props: {
   people: Person[];
   initial: Msg[];
   initialReads: ReadRow[];
+  initialAgents?: AgentRow[];
   signOutAction: () => Promise<void>;
 }) {
   const { room, meId, people } = props;
@@ -86,6 +92,11 @@ export function Chat(props: {
   const [notice, setNotice] = useState<string | null>(null);
   const [flashId, setFlashId] = useState<string | null>(null);
   const [reads, setReads] = useState<ReadRow[]>(props.initialReads);
+  // どの参加者がどの AI か（既読の色に使う。DB の room_agents。取れなければ空＝AI の既読も黒で出す）
+  const [agentRows, setAgentRows] = useState<AgentRow[]>(props.initialAgents ?? []);
+  const agentKeys: AgentKeyOf = useMemo(() => new Map(agentRows.map((a) => [a.participant_id, a.agent_key])), [agentRows]);
+  const agentKeysRef = useRef(agentKeys);
+  useEffect(() => { agentKeysRef.current = agentKeys; }, [agentKeys]);
   const [extra, setExtra] = useState<Record<string, Msg>>({}); // 引用元のうち、いま読み込んでいる範囲の外にあるもの
   const myRead0 = props.initialReads.find((r) => r.participant_id === meId)?.last_read_seq ?? 0;
   const [readBase, setReadBase] = useState(myRead0); // 「ここから未読」の基準（画面を開いた時／裏から戻った時の自分の既読位置）
@@ -102,6 +113,8 @@ export function Chat(props: {
     lockedRef.current = true;
     setLocked(true);
     await supabase.removeAllChannels();
+    // この端末の通知の購読と Service Worker も外す（DB の登録は、無効化のときに DB 側で消えている）
+    await forgetPushDevice(null).catch(() => {});
     // サーバーへの通信なしで、この端末のログイン情報（Cookie）を確実に消す。通信が失敗しても残さない。
     // （サーバー側の取り消しは管理者の無効化でAuth側も停止済み。ここは端末側の後始末）
     await supabase.auth.signOut({ scope: "local" });
@@ -119,7 +132,20 @@ export function Chat(props: {
   const fetchReads = useCallback(async () => {
     const { data, error } = await supabase.from("room_read_state").select("participant_id, last_read_seq").eq("room_id", room.id);
     if (!error && data) setReads((rs) => mergeReads(rs, data as ReadRow[])); // 最大値で取り込む（古い応答で後戻りしない）
+    const ag = await supabase.rpc("room_agents", { p_room_id: room.id });
+    if (!ag.error && Array.isArray(ag.data)) setAgentRows(ag.data as AgentRow[]);
   }, [supabase, room.id]);
+
+  // AI に届ける処理（/api/agent-dispatch）を起こす（作業票 #17）。届けるかどうか・まとめ方・上限は DB が決めるので、
+  // ここは「起こすだけ」。続けて呼ばれても 15 秒に1回にまとめる（最後の1回は必ず後で起こす）。設定の無い環境では何もしない。
+  const kickRef = useRef<{ last: number; timer: ReturnType<typeof setTimeout> | null }>({ last: 0, timer: null });
+  const kickDispatch = useCallback(function kick() {
+    const k = kickRef.current;
+    const wait = k.last + DISPATCH_GAP_MS - Date.now();
+    if (wait > 0) { if (!k.timer) k.timer = setTimeout(() => { k.timer = null; kick(); }, wait); return; }
+    k.last = Date.now();
+    void fetch("/api/agent-dispatch", { method: "POST" }).catch(() => {});
+  }, []);
 
   // 読み込み範囲の外から取った引用元も、取消されうる。通知・再接続・復帰のたびに取り直して、取消前の本文を残さない。
   const extraIdsRef = useRef<string[]>([]);
@@ -170,9 +196,9 @@ export function Chat(props: {
             : await supabase.rpc("send_message", { p_room_id: room.id, p_client_message_id: cmid, p_body: out.body, p_reply_to_id: out.replyToId ?? null });
           if (error?.code === "42501") void verifyAccess(); // 権限がない（無効化など）: 画面を閉じる判断へ
           if (error || !data) throw error ?? new Error("empty");
-          // 合図つきの本文（フェーズ4B）: AI に届ける処理を1回起こす。結果は待たない・失敗しても送信には影響しない
-          // （届けるかどうかは DB が決める。設定の無い環境では何もしない）。
-          if (out.kind === "text" && hasAgentSignal(out.body)) void fetch("/api/agent-dispatch", { method: "POST" }).catch(() => {});
+          // 本文（作業票 #17）: 部屋が「全部の投稿」なら合図なしでも AI に届くので、本文を送るたびに届ける処理を起こす。
+          // 結果は待たない・失敗しても送信には影響しない（届けるかどうか・まとめ方・上限は DB が決める）。
+          if (out.kind === "text") kickDispatch();
           return data as Msg;
         },
         fetchAfter: async (after) => {
@@ -237,6 +263,8 @@ export function Chat(props: {
           if (p.room_id !== room.id || typeof p.participant_id !== "string" || typeof p.last_read_seq !== "number") return;
           const row: ReadRow = { participant_id: p.participant_id, last_read_seq: p.last_read_seq };
           setReads((rs) => mergeReads(rs, [row]));
+          // AI が読んだ・返信した（返信でも AI の既読が進む）: 待っていた続きの依頼があれば届ける（作業票 #17）
+          if (agentKeysRef.current.has(p.participant_id)) kickDispatch();
         })
         .subscribe((status) => {
           if (status === "SUBSCRIBED") { void verifyAccess(); void ctl.sync(); void fetchReads(); void refreshExtra(); setReadTick((t) => t + 1); setImgTick((t) => t + 1); } // 初回接続・再接続のたびに確認して取り直す
@@ -251,6 +279,9 @@ export function Chat(props: {
       if (v) { void verifyAccess(); void ctl.sync(); void fetchReads(); void refreshExtra(); setReadTick((t) => t + 1); setImgTick((t) => t + 1); }
     };
     const timer = setInterval(() => { if (document.visibilityState === "visible") void verifyAccess(); }, ACCESS_CHECK_MS);
+    // 上限で待っている依頼は、時間がたてば届けられる。画面が見えている間だけ、ときどき起こす（作業票 #17。閉じている間は PR B）
+    const dispatchTimer = setInterval(() => { if (document.visibilityState === "visible" && agentKeysRef.current.size > 0) kickDispatch(); }, DISPATCH_POLL_MS);
+    if (agentKeysRef.current.size > 0) kickDispatch();
     const { data: sub } = supabase.auth.onAuthStateChange((event) => { if (event === "SIGNED_OUT") void lock(); });
     const online = () => { if (document.visibilityState === "visible") { void verifyAccess(); void ctl.sync(); void fetchReads(); void refreshExtra(); setReadTick((t) => t + 1); setImgTick((t) => t + 1); } };
     document.addEventListener("visibilitychange", wake);
@@ -259,13 +290,14 @@ export function Chat(props: {
     return () => {
       cancelled = true;
       clearInterval(timer);
+      clearInterval(dispatchTimer);
       sub.subscription.unsubscribe();
       document.removeEventListener("visibilitychange", wake);
       window.removeEventListener("online", online);
       window.removeEventListener("pageshow", online);
       if (channel) void supabase.removeChannel(channel);
     };
-  }, [supabase, room.id, meId, ctl, verifyAccess, lock, fetchReads, refreshExtra]);
+  }, [supabase, room.id, meId, ctl, verifyAccess, lock, fetchReads, refreshExtra, kickDispatch]);
 
   // キーボードで送信欄が隠れないよう、見えている高さに合わせる（iOSはvisualViewportだけが縮む）。
   useEffect(() => {
@@ -435,7 +467,7 @@ export function Chat(props: {
     );
   }
 
-  const othersSeq = othersReadSeq(reads, meId);
+
   const now = Date.now();
   const quoteView = (id: string | null | undefined) => {
     if (!id) return null;
@@ -482,7 +514,9 @@ export function Chat(props: {
     <div className="chat">
       <header className="chat-head">
         <h1>{room.name}</h1>
-        <form action={props.signOutAction}><button className="link" type="submit">ログアウト</button></form>
+        <PushToggle supabase={supabase} />
+        {/* ログアウトの前に、この端末の通知の登録を消す（DB の自分の分・ブラウザの購読・Service Worker） */}
+        <form action={async () => { await forgetPushDevice(supabase).catch(() => {}); await props.signOutAction(); }}><button className="link" type="submit">ログアウト</button></form>
       </header>
       <div className="members" aria-label="メンバー">
         {people.filter((p) => !p.former).map((p) => (
@@ -538,7 +572,11 @@ export function Chat(props: {
                   )}
                 </div>
                 <span className="meta">
-                  {showRead(m, meId, othersSeq) && <span className="read" data-testid="read-mark">既読<br /></span>}
+                  {(() => {
+                    const mark = readMark(m, meId, reads, agentKeys);
+                    // 見た目は「既読」の2文字と色。読み上げは誰が読んだか（色だけに頼らない）
+                    return mark && <span className={`read ${mark.kind}`} data-testid="read-mark" data-read={mark.kind} role="img" aria-label={mark.label} title={mark.label}>既読<br /></span>;
+                  })()}
                   {formatTimeJst(m.created_at)}
                 </span>
               </div>

@@ -1,6 +1,6 @@
 import type { MetadataRoute } from "next";
 
-// 個人情報を含まない。Service Workerは使わない（非公開の本文・認証をキャッシュしない）。
+// 個人情報を含まない。Service Worker（public/sw.js）は通知だけに使い、本文・認証はキャッシュしない（docs/design.md §17）。
 export default function manifest(): MetadataRoute.Manifest {
   return {
     name: "みんなのお部屋",

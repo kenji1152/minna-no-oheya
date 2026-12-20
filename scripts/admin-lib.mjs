@@ -176,11 +176,56 @@ export async function lavaReplyLink(admin, jobId, base, token) {
   if (conn?.agent_key !== "lava") throw new Error("このジョブはラバちゃん宛てではありません");
   return { url: lavaReplyUrl(b.origin, t, job.id), jobId: job.id, state: job.state };
 }
+/** 部屋の参加のしかた（作業票 #17）: signal＝合図つきだけ（既定）/ all＝全部の投稿。 */
+export async function setAgentRoomMode(admin, roomId, mode) {
+  if (!["signal", "all"].includes(mode)) throw new Error("--mode は signal（合図つきだけ）か all（全部の投稿）です");
+  return must(await admin.rpc("admin_set_agent_room_mode", { p_room_id: roomId, p_mode: mode }), "部屋の参加のしかた");
+}
+/** AI ごとの上限（1時間・1日の取り出し回数、読まれない依頼を取り消すまでの分）。指定しなかった値は今のまま。 */
+export async function setAgentLimits(admin, agentKey, { perHour, perDay, staleMinutes } = {}) {
+  if (!["lava", "claude"].includes(agentKey)) throw new Error("--agent は lava か claude です");
+  const cur = must(await admin.from("agent_limits").select("per_hour, per_day, stale_minutes").eq("agent_key", agentKey).maybeSingle(), "上限");
+  const num = (v, name) => {
+    if (v === undefined) return undefined;
+    const n = Number(v);
+    if (!Number.isInteger(n) || n < 0) throw new Error(`${name} は 0 以上の整数です`);
+    return n;
+  };
+  const h = num(perHour, "--per-hour") ?? cur?.per_hour, d = num(perDay, "--per-day") ?? cur?.per_day, st = num(staleMinutes, "--stale-minutes") ?? cur?.stale_minutes ?? null;
+  if (h === undefined || d === undefined) throw new Error("--per-hour と --per-day を指定してください");
+  must(await admin.rpc("admin_set_agent_limits", { p_agent_key: agentKey, p_per_hour: h, p_per_day: d, p_stale_minutes: st }), "上限");
+  return { agentKey, perHour: h, perDay: d, staleMinutes: st };
+}
 /** AI の返信の状態（内部ID・状態・件数だけ。本文・トークンは出さない）。 */
 export async function agentStatus(admin, roomId) {
   const room = must(await admin.from("agent_room_settings").select("enabled").eq("room_id", roomId).maybeSingle(), "部屋のスイッチ");
+  // 参加のしかた・上限は作業票 #17 の DB 更新のあとだけある（無ければ表示しない）
+  const modeRes = await admin.from("agent_room_settings").select("mode").eq("room_id", roomId).maybeSingle();
+  const limRes = await admin.from("agent_limits").select("agent_key, per_hour, per_day, stale_minutes").order("agent_key");
   const conns = must(await admin.from("agent_connections").select("participant_id, agent_key, enabled"), "AI の接続");
-  const jobs = must(await admin.from("agent_jobs").select("id, agent_id, message_id, state, attempts, created_at").eq("room_id", roomId).order("created_at"), "ジョブ");
+  const jobs = must(await admin.from("agent_jobs").select("*").eq("room_id", roomId).order("created_at"), "ジョブ");
   const events = must(await admin.from("agent_events").select("at, kind, agent_id, job_id, http_status").or(`room_id.eq.${roomId},room_id.is.null`).order("id", { ascending: false }).limit(50), "記録");
-  return { roomEnabled: !!room?.enabled, connections: conns, jobs, events };
+  return {
+    roomEnabled: !!room?.enabled, connections: conns, jobs, events,
+    mode: modeRes.error ? null : (modeRes.data?.mode ?? "signal"),
+    limits: limRes.error ? [] : limRes.data ?? [],
+  };
+}
+
+/**
+ * 通知（作業票 #17・PR B）: DB が新しい投稿のたびに起こす入口（/api/push/hook）と合言葉を設定する。off で止める。
+ * 合言葉はアプリの環境変数 PUSH_HOOK_SECRET と同じ値。戻り値・ログには出さない。
+ */
+export async function setPushHook(admin, { url, secret, off } = {}) {
+  if (off) {
+    must(await admin.rpc("admin_set_push_hook", { p_url: null, p_secret: null }), "通知の入口");
+    return { on: false };
+  }
+  let u;
+  try { u = new URL(String(url ?? "")); } catch { throw new Error("--url は https の URL です"); }
+  if (u.protocol !== "https:") throw new Error("--url は https の URL です");
+  if (u.pathname !== "/api/push/hook" || u.search || u.hash) throw new Error("--url は <アプリのURL>/api/push/hook です");
+  if (typeof secret !== "string" || secret.length < 32 || secret.length > 200) throw new Error("合言葉（PUSH_HOOK_SECRET）は 32 文字以上 200 文字以下です");
+  must(await admin.rpc("admin_set_push_hook", { p_url: u.toString(), p_secret: secret }), "通知の入口");
+  return { on: true };
 }

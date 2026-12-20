@@ -198,3 +198,48 @@ test("appsscript.json: 権限はメールの送信だけ。Web アプリは持�
   assert.equal(m.runtimeVersion, "V8");
   assert.doesNotMatch(CODE, /GmailApp|UrlFetchApp|DriveApp|@[a-z0-9-]+\.[a-z]/i, "Gmail を読む部品・外部への通信・実アドレスを使わない");
 });
+
+// ---------------------------------------------------------------- 作業票 #17: 会話・返信が必要か・「読んだだけURL」
+test("返信が要らない依頼: 「読んだだけURL：」の行を専用URLの後に足す。件名・今までの見出しの順は変えない", () => {
+  const g = gas();
+  const reply = lavaReplyUrl(ORIGIN, REPLY_TOKEN, JOB);
+  assert.deepEqual(g.post(goodReq({ body: "（ここから、まだ読んでいない投稿）\nテストA: 会話です", must_reply: false, read_url: reply + "&done=" })), { ok: true });
+  const m = g.sent[0];
+  assert.equal(m.subject, "MINNA-ROOM-LAVA-REPLY");
+  const lines = m.body.split("\n");
+  const iJob = lines.indexOf(`依頼番号：${JOB}`), iHead = lines.indexOf("部屋の投稿："), iUrl = lines.indexOf(`専用URL：${reply}`);
+  const iRead = lines.indexOf(`読んだだけURL：${reply}&done=`), iHow = lines.indexOf("開き方：");
+  assert.ok(iJob >= 0 && iJob < iHead && iHead < iUrl && iUrl < iRead && iRead < iHow, m.body);
+  assert.ok(lines.includes("テストA: 会話です"));
+  assert.match(m.body, /返信するかどうかは、あなたが決めてください/);
+  assert.match(m.body, /読んだだけURLの最後に「1」を付けて/);
+  assert.match(m.body, /100文字以内/);
+});
+
+test("返信が必要な依頼（must_reply が true・無い＝古いアプリ）: 「読んだだけURL」は載せない。読んだだけURLが付いていたら断る", () => {
+  for (const over of [{}, { must_reply: true }]) {
+    const g = gas();
+    assert.deepEqual(g.post(goodReq(over)), { ok: true });
+    assert.doesNotMatch(g.sent[0].body, /読んだだけURL/);
+    assert.match(g.sent[0].body, /返信してください/);
+  }
+  const g = gas();
+  const reply = lavaReplyUrl(ORIGIN, REPLY_TOKEN, JOB);
+  assert.deepEqual(g.post(goodReq({ must_reply: true, read_url: reply + "&done=" })), { ok: false, error: "bad_read_url" });
+  assert.equal(g.sent.length, 0);
+});
+
+test("読んだだけURLの形: 専用URL＋「&done=」（値は空）だけ。別のジョブ・値つき・別のオリジン・無しは断り、メールを送らない", () => {
+  const reply = lavaReplyUrl(ORIGIN, REPLY_TOKEN, JOB);
+  const J2 = "22222222-2222-4333-8444-555555555555";
+  const bad = [
+    undefined, "", reply, reply + "&done=1", reply + "&done=&body=x",
+    lavaReplyUrl(ORIGIN, REPLY_TOKEN, J2) + "&done=", lavaReplyUrl("https://evil.example.invalid", REPLY_TOKEN, JOB) + "&done=",
+  ];
+  for (const read_url of bad) {
+    const g = gas();
+    assert.deepEqual(g.post(goodReq({ must_reply: false, read_url })), { ok: false, error: "bad_read_url" }, String(read_url));
+    assert.equal(g.sent.length, 0);
+  }
+  void jobKey;
+});
