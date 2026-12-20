@@ -41,7 +41,8 @@ button { font: inherit; }
 .who { font-size: 11px; color: var(--muted); padding: 0 4px; }
 .bubble { padding: 9px 12px; border-radius: 16px; background: var(--other); white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; font-size: 16px; border: 1px solid var(--line); }
 .row.me .bubble { background: var(--me); border-color: transparent; }
-.meta { font-size: 10px; color: var(--muted); align-self: flex-end; white-space: nowrap; padding-bottom: 2px; }
+.meta { font-size: 10px; color: var(--muted); align-self: flex-end; white-space: nowrap; padding-bottom: 2px; flex: none; }
+.row.me .meta { text-align: right; }
 .meta .fail { color: var(--danger); }
 .meta button { background: none; border: 0; color: var(--danger); text-decoration: underline; padding: 0 2px; font-size: 11px; }
 .banner { background: #fbe9e5; color: var(--danger); font-size: 13px; padding: 8px 14px; display: flex; gap: 8px; align-items: center; }

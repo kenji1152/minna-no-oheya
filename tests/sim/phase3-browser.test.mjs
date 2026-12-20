@@ -97,6 +97,45 @@ test("既読: 相手が画面を開いて末尾まで見ると、自分の投稿
   assert.equal(await a.page.locator('[data-testid="read-mark"]').count(), 1);
 });
 
+test("既読（2026-12-21）: 他の人の投稿にも出る。数えるのは投稿した本人と自分以外。読み上げは部屋の表示名。左の吹き出しでも時刻のそばに収まる", { skip }, async () => {
+  await db.setup.query("update public.participants set display_name='くろたん' where id=$1", [f.pClaude]);
+  // どの参加者がどの AI か（room_agents の元）。届ける設定は無効のまま
+  await db.setup.query("insert into public.agent_connections (participant_id, agent_key) values ($1,'claude'),($2,'lava') on conflict do nothing", [f.pClaude, f.pLava]);
+  const tag = randomUUID().slice(0, 5);
+  const long = `他の人の投稿-${tag}: ${"とても長い文章です。".repeat(12)}`;
+  const m = await sendAs(f.authB, long);
+  const setRead = (pid, seq) => db.setup.query(
+    "insert into public.room_read_state (room_id, participant_id, last_read_seq) values ($1,$2,$3) on conflict (room_id, participant_id) do update set last_read_seq = greatest(public.room_read_state.last_read_seq, excluded.last_read_seq)",
+    [f.roomA, pid, seq]);
+  await setRead(f.pB, m.seq); // 投稿した本人(B)が読んでいても数えない
+  const a = await login(users[0]);
+  const row = a.page.locator(`.row[data-seq="${m.seq}"]`);
+  await row.waitFor();
+  assert.equal(await row.locator('[data-testid="read-mark"]').count(), 0, "本人と自分しか読んでいなければ出ない");
+  await setRead(f.pClaude, m.seq);
+  await setRead(f.pLava, m.seq);
+  // AI がいる部屋では AI への届けを起こす通信が続くので、networkidle は待たない
+  const p2 = await a.ctx.newPage();
+  await p2.goto(`${base}/`, { waitUntil: "domcontentloaded" });
+  await p2.waitForSelector('[data-testid="chat-log"]');
+  const mark = p2.locator(`.row[data-seq="${m.seq}"] [data-testid="read-mark"]`);
+  await mark.waitFor({ timeout: 10000 });
+  assert.equal(await mark.getAttribute("data-read"), "both");
+  assert.equal(await mark.getAttribute("aria-label"), "くろたんとラバちゃんが既読");
+  // iPhone の幅（390px）で、左側の吹き出しの横に時刻と既読が収まり、はみ出さない
+  const box = await p2.evaluate((seq) => {
+    const r = document.querySelector(`.row[data-seq="${seq}"]`), meta = r.querySelector(".meta"), bub = r.querySelector(".bubble"), log = document.querySelector('[data-testid="chat-log"]');
+    const a = meta.getBoundingClientRect(), b = bub.getBoundingClientRect(), l = log.getBoundingClientRect();
+    return { metaLeft: a.left, metaRight: a.right, bubRight: b.right, logRight: l.right, metaBottom: a.bottom, bubBottom: b.bottom, metaW: a.width };
+  }, m.seq);
+  assert.ok(box.metaLeft >= box.bubRight, "時刻と既読は吹き出しの右");
+  assert.ok(box.metaRight <= box.logRight, "画面からはみ出さない");
+  assert.ok(Math.abs(box.metaBottom - box.bubBottom) <= 6, "吹き出しの下端にそろう");
+  assert.ok(box.metaW < 60, "折り返さず、細い欄に収まる");
+  await db.setup.query("update public.participants set display_name='Claude' where id=$1", [f.pClaude]);
+  await db.setup.query("delete from public.agent_connections where participant_id in ($1,$2)", [f.pClaude, f.pLava]);
+});
+
 test("未読の区切り: 開くと「ここから未読」が出て、そこへ移る。末尾に来るまでは既読を送らない。末尾へ行くと既読になる", { skip }, async () => {
   const b0 = await login(users[1]);
   const start = Number((await db.setup.query("select last_seq s from public.rooms where id=$1", [f.roomA])).rows[0].s);

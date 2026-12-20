@@ -105,6 +105,9 @@ export async function startSimBackend({ db, users, secret = crypto.randomBytes(3
             if (!keys.every((k) => IDENT.test(k))) return send(res, 400, { message: "bad arg" });
             const sql = `select * from public.${name}(${keys.map((k, i) => `${k} := $${i + 1}`).join(", ")})`;
             const rows = await asUser(client, { role: w.role, sub: w.sub }, (c) => c.query(sql, keys.map((k) => args[k])).then((r) => r.rows));
+            // 表を返す関数（returns table / setof）は、本物の PostgREST と同じく配列で返す（例: room_agents・room_avatars）
+            const retset = (await client.query("select bool_or(proretset) s from pg_proc where proname=$1 and pronamespace='public'::regnamespace", [name])).rows[0]?.s;
+            if (retset) return send(res, 200, rows);
             const row = rows[0];
             if (row && Object.keys(row).length === 1 && Object.keys(row)[0] === name) return send(res, 200, row[name]);
             return send(res, 200, row ?? null);

@@ -235,6 +235,7 @@ export function Chat(props: {
   );
   const snap = ctl.snapshot();
   const byId = useMemo(() => new Map(people.map((p) => [p.id, p])), [people]);
+  const nameOf = useCallback((id: string) => byId.get(id)?.display_name, [byId]); // 既読の読み上げに使う表示名
 
   // 受信: 自分宛ての非公開Broadcast（member:<自分のID>。本文なし）は「取り直しの合図」。表示は常にDBから取った行だけ。
   // 通知はサーバーが送信の瞬間に「有効なメンバー」だけの宛先へ送る。無効化されると、この購読には何も届かなくなる（§12.7）。
@@ -573,8 +574,8 @@ export function Chat(props: {
                 </div>
                 <span className="meta">
                   {(() => {
-                    const mark = readMark(m, meId, reads, agentKeys);
-                    // 見た目は「既読」の2文字と色。読み上げは誰が読んだか（色だけに頼らない）
+                    const mark = readMark(m, meId, reads, agentKeys, nameOf);
+                    // 見た目は「既読」の2文字と色。読み上げは誰が読んだか（色だけに頼らない）。自分の投稿に限らず、どの投稿にも出す
                     return mark && <span className={`read ${mark.kind}`} data-testid="read-mark" data-read={mark.kind} role="img" aria-label={mark.label} title={mark.label}>既読<br /></span>;
                   })()}
                   {formatTimeJst(m.created_at)}
