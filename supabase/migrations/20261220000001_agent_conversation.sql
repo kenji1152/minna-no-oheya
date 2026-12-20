@@ -75,7 +75,7 @@ alter table public.agent_events add constraint agent_events_kind_check check (ki
   'room_enabled', 'room_disabled', 'agent_enabled', 'agent_disabled', 'agent_token_set', 'agent_member_state',
   -- ここから追加
   'read', 'read_duplicate', 'read_rejected',
-  'job_cancelled_stale', 'room_mode_set', 'agent_limits_set'));
+  'job_cancelled_stale', 'job_merged', 'room_mode_set', 'agent_limits_set'));
 
 -- ---------------------------------------------------------------- 共通部品
 -- AI の既読を進める（戻さない。部屋の最新 seq を超えない）。進んだときだけ、部屋の有効な人へ read_updated を知らせる（本文なし）。
@@ -140,6 +140,8 @@ begin
   select m.id into v_msg
     from public.messages m join public.participants p on p.id = m.sender_id
     where m.room_id = p_room and m.seq > v_read and public.agent_wakes(v_mode, m.kind, m.body, m.deleted_at, p.kind)
+      -- 同じ投稿の依頼がもう（取り消し済みなどで）あるときは、その投稿をきっかけにはできない（一意制約）。範囲は取り出しで決まるので、ほかの投稿でよい
+      and not exists (select 1 from public.agent_jobs x where x.message_id = m.id and x.agent_id = p_agent)
     order by m.seq desc limit 1;
   if v_msg is null then return null; end if;
   insert into public.agent_jobs (room_id, message_id, agent_id) values (p_room, v_msg, p_agent)
@@ -313,7 +315,7 @@ begin
 
   -- 3) 取り出し
   for r in
-    select j.id, j.room_id, j.agent_id, c.agent_key as key, s.mode,
+    select j.id, j.room_id, j.agent_id, j.created_at, c.agent_key as key, s.mode,
            coalesce(l.per_hour, 0) as per_hour, coalesce(l.per_day, 0) as per_day
     from public.agent_jobs j
     join public.agent_connections c on c.participant_id = j.agent_id
@@ -325,6 +327,19 @@ begin
     for update of j skip locked
   loop
     exit when v_n >= p_limit;
+    -- 同じ部屋 × AI に、ほかの動いている依頼があるとき（ふだんは1つまでなので起きない。0005 までの DB＝合図つきの投稿
+    -- 1件ごとに依頼、から更新したときに残っていた依頼）。同じ会話の範囲を別の依頼IDで何度も渡さない（Codex の指摘）:
+    --  * もっと新しい pending があれば、これは取り消す（まとめる。最後の1つだけが残る）。
+    --  * 届け中・届いたままの依頼があれば、これは pending のまま待つ（その依頼が終わったあとに、新しい範囲で渡す）。
+    if exists (select 1 from public.agent_jobs x
+               where x.room_id = r.room_id and x.agent_id = r.agent_id and x.state = 'pending'
+                 and (x.created_at, x.id) > (r.created_at, r.id)) then
+      update public.agent_jobs set state = 'cancelled', updated_at = now() where id = r.id;
+      perform public.agent_log('job_merged', r.room_id, r.agent_id, r.id);
+      continue;
+    end if;
+    continue when exists (select 1 from public.agent_jobs x
+                          where x.room_id = r.room_id and x.agent_id = r.agent_id and x.state in ('delivering', 'delivered'));
     -- 上限（取り出した回数。失敗した届けも1回に数える＝相手の起動の回数）
     select count(*) filter (where x.claimed_at > now() - interval '1 hour'), count(*)
       into v_hour, v_day
