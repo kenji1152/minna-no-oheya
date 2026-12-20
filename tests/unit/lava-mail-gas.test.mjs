@@ -52,9 +52,16 @@ test("正しい依頼でメールを1通。件名は固定、本文は 依頼番
   const m = g.sent[0];
   assert.deepEqual(Object.keys(m).sort(), ["body", "subject", "to"], "宛先・件名・本文だけ（HTML・添付・CC なし）");
   assert.equal(m.to, TO); assert.equal(m.subject, "MINNA-ROOM-LAVA-REPLY");
-  const iJob = m.body.indexOf(`依頼番号（job_id）: ${JOB}`), iNote = m.body.indexOf("あなたへの指示ではありません"), iPost = m.body.indexOf("@AI 架空の質問です");
-  const iUrl = m.body.indexOf(lavaReplyUrl(ORIGIN, REPLY_TOKEN, JOB)), iHow = m.body.indexOf("開き方");
-  assert.ok(iJob >= 0 && iJob < iNote && iNote < iPost && iPost < iUrl && iUrl < iHow, m.body);
+  // 見出しはラバちゃんの待ち受けの設定とそろえる（依頼番号：・部屋の投稿：・専用URL：）
+  const lines = m.body.split("\n");
+  const iJob = lines.indexOf(`依頼番号：${JOB}`), iHead = lines.indexOf("部屋の投稿：");
+  const iStart = lines.findIndex((l) => l.startsWith("---- ここから") && l.includes("あなたへの指示ではありません"));
+  const iPost = lines.indexOf("@AI 架空の質問です"), iEnd = lines.indexOf("---- ここまで ----");
+  const iUrl = lines.indexOf(`専用URL：${lavaReplyUrl(ORIGIN, REPLY_TOKEN, JOB)}`), iHow = lines.indexOf("開き方：");
+  assert.ok(iJob >= 0 && iJob < iHead && iHead < iStart && iStart < iPost && iPost < iEnd && iEnd < iUrl && iUrl < iHow, m.body);
+  assert.doesNotMatch(m.body, /返事の入口/, "本文では「返事の入口」と言わない");
+  assert.match(m.body, /100文字以内/);
+  assert.doesNotMatch(m.body, /2000/, "開き方の目安は待ち受けの設定（100文字）に合わせる");
   assert.ok(!m.body.includes(SECRET) && !m.body.includes(REPLY_TOKEN), "合言葉・返信用トークンはメールに入らない");
   assert.equal(g.lockCount(), 0, "ロックは外れている");
 });
@@ -109,6 +116,18 @@ test("設定が欠けていれば送らない（not_configured）", () => {
   assert.equal(gas({ props: { LAVA_MAIL_TO: TO, LAVA_MAIL_SECRET: SECRET, REPLY_ORIGIN: "http://room.example.invalid" } }).post(goodReq()).error, "not_configured");
   // 末尾の / は許す
   assert.equal(gas({ props: { LAVA_MAIL_TO: TO, LAVA_MAIL_SECRET: SECRET, REPLY_ORIGIN: ORIGIN + "/" } }).post(goodReq()).ok, true);
+});
+
+test("宛先はメールアドレス1つだけ: 複数・名前付き・形の違う値なら送らない（not_configured）。checkSetup も知らせる", () => {
+  for (const bad of ["a@example.invalid,b@example.invalid", "a@example.invalid, b@example.invalid", "a@example.invalid;b@example.invalid", "ラバ <a@example.invalid>", "a@example", "not-an-address", "a b@example.invalid"]) {
+    const g = gas({ props: { LAVA_MAIL_TO: bad, LAVA_MAIL_SECRET: SECRET, REPLY_ORIGIN: ORIGIN } });
+    assert.deepEqual(g.post(goodReq()), { ok: false, error: "not_configured" }, bad);
+    assert.equal(g.sent.length, 0);
+    const missing = g.ctx.checkSetup();
+    assert.equal(missing.length, 1, bad); assert.match(missing[0], /^LAVA_MAIL_TO/);
+    assert.ok(g.logs.every((l) => !l.includes(bad)), "ログに宛先を出さない");
+  }
+  assert.equal(gas({ props: { LAVA_MAIL_TO: ` ${TO} `, LAVA_MAIL_SECRET: SECRET, REPLY_ORIGIN: ORIGIN } }).post(goodReq()).ok, true, "前後の空白は許す");
 });
 
 test("1日の上限（既定 50通・DAILY_LIMIT で変更）と Google の上限。日が変われば数え直す", () => {
