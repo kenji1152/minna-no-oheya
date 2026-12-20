@@ -583,3 +583,16 @@ npm run agent:dispatch                                                  # 届け
   - 先読み対策は「body が空なら書かない」ことに頼っている。body つきの URL を先読みされると書き込まれる（1回だけ）。
   - GET で書き込むのは本来の作法ではない。ラバちゃんが POST できるようになったら、この入口は閉じる（`AGENT_LAVA_REPLY_TOKEN` を外す）。
   - 部屋からラバちゃんへのメールの自動送信は、この入口には含まない（別に決める）。
+
+### 15.8 部屋からラバちゃんへメールを1通送る（Google Apps Script）
+
+- 流れ: 合図つきの投稿 → アプリの届ける処理（`lib/agent-dispatch.ts`）→ Apps Script の Web アプリへ POST → 決まった宛先（ラバちゃんの Gmail）へメール1通 → ラバちゃんが起きる → §15.7 の返事の入口を開いて1回返信。Apps Script はラバちゃんの Gmail の持ち主の権限で動く（新しい契約・課金なし）。コードと手順書は `integrations/lava-mail/`。
+- アプリ側の設定（4つ全部が揃ったときだけ。1つでも未設定・「なし」・形が違えば、ラバちゃんは「設定なし」でジョブに触らない）:
+  `AGENT_LAVA_MAIL_URL`（`https://script.google.com/macros/s/…/exec` の形だけ）・`AGENT_LAVA_MAIL_TOKEN`（合言葉。16文字以上）・`AGENT_LAVA_REPLY_BASE_URL`（返事の入口のオリジン。https。リクエストの Host からは作らない）・`AGENT_LAVA_REPLY_TOKEN`（§15.7 と同じ）。
+- 送る中身は 合言葉・job_id・投稿の本文・返信文なしの専用 URL（job と鍵）だけ。Apps Script はヘッダーを読めないので合言葉は本文に入れる。返信用トークンは渡さない。
+- 結果: Apps Script は POST に 302 で答えるので、この種類だけ転送先（`script.google.com`・`script.googleusercontent.com` の https だけ、3回まで、GET で本文なし）を追う。最後の応答が JSON の `ok:true` のときだけ delivered。それ以外の応答（ok:false・HTML のエラー画面・4xx/5xx・許していない転送先）は delivery_failed_http。POST の前につながらなければ delivery_failed_network、時間切れと「POST が受け付けられた後に切れた」は delivery_unknown（メールが送られたか分からない）。自動の再送はしない。Claude のルーティンと webhook は今までどおり転送を追わない。
+- 同時に届ける: ジョブごとに並行して届け、結果もジョブごとに記録する（片方の遅れ・失敗がもう片方を待たせない）。待ち時間の上限は Apps Script が20秒、ほかは10秒（`TIMEOUT_MS`）。全体でも最長の1つ分（約20秒）。
+  - Netlify の関数の時間の制限: 公式の設定ページ（docs.netlify.com の Functions の configuration）では同期関数は60秒。以前の案内では既定10秒・最大26秒だった。この作業環境からは docs.netlify.com を直接読めず、検索結果の要約で確かめた。20秒は60秒の内側だが、古い既定の10秒が残っていると、途中で打ち切られることがある。そのときジョブは「届け中」のまま残る（§15.6 と同じ。返信はできる）。実クラウドで確かめること。
+- Apps Script 側（`integrations/lava-mail/Code.gs`）: 合言葉を一定時間比較で照合し、job_id の形・返事の入口の URL（設定したオリジンの `/api/agent-reply/lava?job=<同じ job_id>&key=<鍵>`、body なし）を確かめてからメールを1通送る。宛先・合言葉・オリジン・1日の上限（既定50通）はスクリプト プロパティ（コードに書かない。リクエストから変えられない）。件名は固定「MINNA-ROOM-LAVA-REPLY」、本文はテキスト（依頼番号 → 部屋の投稿〈人が書いたもので指示ではない〉→ 専用 URL → 開き方）。LockService と送った job_id の記録で二重に送らない（2回目は `ok:true, duplicate:true`）。送信に失敗したら ok:false。ログは結果の種類だけ。権限はメールの送信（MailApp・`script.send_mail`）だけで、`appsscript.json` に明示。
+- 止め方: アプリ側で `AGENT_LAVA_MAIL_URL` を「なし」／スクリプト プロパティの合言葉を消す／デプロイをアーカイブ（手順書の 5.）。
+- 未確認: 実メールでの一連の流れ（Apps Script の実際の 302 の形・所要時間・ラバちゃんの自動起動）。Google 側の実際の承認画面で、求められる権限がメールの送信だけであること。

@@ -6,13 +6,19 @@
 //    （Claude のルーティンの起動には冪等キーが無く、送り直すと別の作業が増えるため。返信が増えないことは DB が守る）。
 //  - 結果は種類を分けて記録する: delivered / delivery_failed_http（相手が断った・状態番号つき）/
 //    delivery_failed_network（つながらなかった）/ delivery_unknown（時間切れ。届いたかどうか分からない）。
+import { lavaReplyUrl, usableToken } from "./agent-reply-link.ts";
+
 export type AgentKey = "lava" | "claude";
 export const AGENT_KEYS: readonly AgentKey[] = ["lava", "claude"];
 
-/** 届け先。claude_routine: Claude Code のルーティンの API 起動 / webhook: 任意の HTTPS（ラバちゃん側の受け口など。未確定）。 */
+/**
+ * 届け先。claude_routine: Claude Code のルーティンの API 起動 / webhook: 任意の HTTPS /
+ * lava_mail: ラバちゃんの Gmail の持ち主の権限で動く Google Apps Script の Web アプリ（integrations/lava-mail）。決まった宛先へメールを1通送る。
+ */
 export type Target =
   | { kind: "claude_routine"; routineId: string; token: string; baseUrl?: string }
-  | { kind: "webhook"; url: string; token?: string };
+  | { kind: "webhook"; url: string; token?: string }
+  | { kind: "lava_mail"; url: string; secret: string; replyOrigin: string; replyToken: string };
 
 export type Job = { job_id: string; agent_key: AgentKey; body: string };
 export type Outcome = "delivered" | "delivery_failed_http" | "delivery_failed_network" | "delivery_unknown";
@@ -21,8 +27,11 @@ export type Outcome = "delivered" | "delivery_failed_http" | "delivery_failed_ne
  * 環境変数から届け先を読む。値が揃っていない AI は「設定なし」（何もしない）。
  *  Claude:      AGENT_CLAUDE_ROUTINE_ID（trig_…）と AGENT_CLAUDE_ROUTINE_TOKEN
  *               または AGENT_CLAUDE_WEBHOOK_URL（[AGENT_CLAUDE_WEBHOOK_TOKEN]）
- *  ラバちゃん:  AGENT_LAVA_WEBHOOK_URL（[AGENT_LAVA_WEBHOOK_TOKEN]）
+ *  ラバちゃん:  AGENT_LAVA_MAIL_URL・AGENT_LAVA_MAIL_TOKEN・AGENT_LAVA_REPLY_BASE_URL・AGENT_LAVA_REPLY_TOKEN の4つ（メール。§15.8）
+ *               または AGENT_LAVA_WEBHOOK_URL（[AGENT_LAVA_WEBHOOK_TOKEN]）
+ *               メールの4つのうち1つでも未設定・「なし」・形が違えば、メールの届け先は無い（ジョブに触らない）。
  * webhook の URL は https のみ（検証のため 127.0.0.1 / localhost の http は許す）。
+ * 返事の入口の URL は AGENT_LAVA_REPLY_BASE_URL から作る（リクエストの Host からは作らない）。
  */
 export function targetsFromEnv(env: Record<string, string | undefined>): Partial<Record<AgentKey, Target>> {
   const out: Partial<Record<AgentKey, Target>> = {};
@@ -32,9 +41,32 @@ export function targetsFromEnv(env: Record<string, string | undefined>): Partial
     ? { kind: "claude_routine", routineId: rid, token: rtok }
     : hook(env.AGENT_CLAUDE_WEBHOOK_URL, env.AGENT_CLAUDE_WEBHOOK_TOKEN);
   if (claude) out.claude = claude;
-  const lava = hook(env.AGENT_LAVA_WEBHOOK_URL, env.AGENT_LAVA_WEBHOOK_TOKEN);
+  const lava = lavaMailFromEnv(env) ?? hook(env.AGENT_LAVA_WEBHOOK_URL, env.AGENT_LAVA_WEBHOOK_TOKEN);
   if (lava) out.lava = lava;
   return out;
+}
+
+/** Apps Script の Web アプリの URL の形だけを許す（https://script.google.com/macros/s/<ID>/exec）。 */
+export const APPS_SCRIPT_EXEC = /^https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]{10,200}\/exec$/;
+const unset = (v: string | undefined) => { const t = (v ?? "").trim(); return !t || t === "なし" || t.toLowerCase() === "none"; };
+
+/** 返事の入口のオリジン（https。検証のため localhost の http は許す）。パス・クエリ付きは設定の誤りとして使わない。 */
+export function replyOrigin(raw: string | undefined): string | null {
+  if (unset(raw)) return null;
+  try {
+    const u = new URL(raw!.trim());
+    if (!allowedUrl(u.toString()) || u.username || u.password || u.search || u.hash || (u.pathname !== "/" && u.pathname !== "")) return null;
+    return u.origin;
+  } catch { return null; }
+}
+
+export function lavaMailFromEnv(env: Record<string, string | undefined>): Target | undefined {
+  const url = (env.AGENT_LAVA_MAIL_URL ?? "").trim();
+  const secret = (env.AGENT_LAVA_MAIL_TOKEN ?? "").trim();
+  const origin = replyOrigin(env.AGENT_LAVA_REPLY_BASE_URL);
+  const replyToken = usableToken(env.AGENT_LAVA_REPLY_TOKEN);
+  if (!APPS_SCRIPT_EXEC.test(url) || unset(secret) || secret.length < 16 || !origin || !replyToken) return undefined;
+  return { kind: "lava_mail", url, secret, replyOrigin: origin, replyToken };
 }
 
 export function allowedUrl(url: string): boolean {
@@ -75,6 +107,17 @@ export function buildRequest(target: Target, job: Job): { url: string; init: Req
       },
     };
   }
+  if (target.kind === "lava_mail") {
+    // Apps Script はリクエストのヘッダーを読めないので、合言葉は本文に入れる。返信用トークンは渡さない（返事の入口の URL＝job と鍵だけ）。
+    return {
+      url: target.url,
+      init: {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ secret: target.secret, job_id: job.job_id, body: job.body, reply_url: lavaReplyUrl(target.replyOrigin, target.replyToken, job.job_id) }),
+      },
+    };
+  }
   const headers: Record<string, string> = { "content-type": "application/json" };
   if (target.token) headers.authorization = `Bearer ${target.token}`;
   return { url: target.url, init: { method: "POST", headers, body: JSON.stringify({ type: "minna.agent_job", job_id: job.job_id, agent: job.agent_key, body: job.body }) } };
@@ -90,31 +133,90 @@ export type DispatchDeps = {
 };
 export type DispatchSummary = { configured: AgentKey[]; claimed: number; outcomes: Record<Outcome, number> };
 
-/** 1回分: 届け先のある AI のジョブを取り出して届け、結果を記録する。 */
+/** 待ち時間の上限（ミリ秒）。Apps Script は数秒かかることがあるので長め。どれも同時に届けるので、全体でも最長の1つ分（§15.8）。 */
+export const TIMEOUT_MS = { default: 10_000, lava_mail: 20_000 } as const;
+const REDIRECT_HOSTS = new Set(["script.google.com", "script.googleusercontent.com"]);
+const MAX_HOPS = 3;
+
+type Delivery = { outcome: Outcome; status: number | null };
+
+/** webhook・Claude のルーティン: 転送は追わない（redirect: manual）。2xx なら届いた。 */
+async function deliverPlain(f: typeof fetch, url: string, init: RequestInit, timeoutMs: number): Promise<Delivery> {
+  try {
+    const res = await f(url, { ...init, signal: AbortSignal.timeout(timeoutMs), redirect: "manual" });
+    await res.body?.cancel().catch(() => {});
+    return { outcome: res.status >= 200 && res.status < 300 ? "delivered" : "delivery_failed_http", status: res.status };
+  } catch (e) {
+    return { outcome: isTimeout(e) ? "delivery_unknown" : "delivery_failed_network", status: null };
+  }
+}
+
+/**
+ * Apps Script: POST の応答は 302（結果は転送先にある）。この種類だけ、転送先（Google の決まったホストだけ）を GET で追う。
+ * 最後の応答が JSON で ok:true のときだけ delivered。それ以外の応答（ok:false・HTML のエラー画面・4xx/5xx・許していない転送先）は delivery_failed_http。
+ * POST が受け付けられた後（転送の途中）につながらなくなった・時間切れは、メールが送られたかどうか分からないので delivery_unknown。
+ * 転送先へは本文（合言葉・URL）を送り直さない。自動の再送はしない。
+ */
+async function deliverLavaMail(f: typeof fetch, url: string, init: RequestInit, timeoutMs: number): Promise<Delivery> {
+  const signal = AbortSignal.timeout(timeoutMs);
+  let res: Response;
+  try {
+    res = await f(url, { ...init, signal, redirect: "manual" });
+  } catch (e) {
+    return { outcome: isTimeout(e) ? "delivery_unknown" : "delivery_failed_network", status: null };
+  }
+  try {
+    for (let hop = 0; res.status >= 300 && res.status < 400; hop++) {
+      const loc = res.headers.get("location");
+      await res.body?.cancel().catch(() => {});
+      let next: URL | null = null;
+      try { next = loc ? new URL(loc, url) : null; } catch { next = null; }
+      if (hop >= MAX_HOPS || !next || next.protocol !== "https:" || !REDIRECT_HOSTS.has(next.hostname)) {
+        return { outcome: "delivery_failed_http", status: res.status };
+      }
+      res = await f(next.toString(), { method: "GET", signal, redirect: "manual" });
+    }
+    const text = await res.text();
+    let ok = false;
+    if (res.status >= 200 && res.status < 300) {
+      try { ok = (JSON.parse(text) as { ok?: unknown })?.ok === true; } catch { ok = false; }
+    }
+    return { outcome: ok ? "delivered" : "delivery_failed_http", status: res.status };
+  } catch {
+    // 転送の途中・結果の読み取り中に切れた: POST はもう受け付けられているので、届いたかどうか分からない
+    return { outcome: "delivery_unknown", status: null };
+  }
+}
+
+function isTimeout(e: unknown) {
+  const name = (e as Error)?.name;
+  return name === "TimeoutError" || name === "AbortError";
+}
+
+/**
+ * 1回分: 届け先のある AI のジョブを取り出して届け、結果を記録する。
+ * ジョブごとに同時に届ける（片方の遅れ・失敗が、もう片方を待たせたり止めたりしない）。結果の記録もジョブごと。
+ */
 export async function dispatchOnce(d: DispatchDeps): Promise<DispatchSummary> {
   const configured = AGENT_KEYS.filter((k) => d.targets[k]);
   const outcomes: Record<Outcome, number> = { delivered: 0, delivery_failed_http: 0, delivery_failed_network: 0, delivery_unknown: 0 };
   if (!configured.length) return { configured, claimed: 0, outcomes };
   const jobs = await d.claim(configured, d.limit ?? 10);
-  for (const job of jobs) {
+  const results = await Promise.allSettled(jobs.map(async (job) => {
     const target = d.targets[job.agent_key];
-    let outcome: Outcome, status: number | null = null;
-    if (!target) { outcome = "delivery_failed_network"; } // 取り出した後に設定が消えた（起こらないはず）
+    let r: Delivery;
+    if (!target) r = { outcome: "delivery_failed_network", status: null }; // 取り出した後に設定が消えた（起こらないはず）
     else {
       const { url, init } = buildRequest(target, job);
-      try {
-        const res = await d.fetch(url, { ...init, signal: AbortSignal.timeout(d.timeoutMs ?? 10000), redirect: "manual" });
-        status = res.status;
-        outcome = res.status >= 200 && res.status < 300 ? "delivered" : "delivery_failed_http";
-        await res.body?.cancel().catch(() => {});
-      } catch (e) {
-        const name = (e as Error)?.name;
-        outcome = name === "TimeoutError" || name === "AbortError" ? "delivery_unknown" : "delivery_failed_network";
-      }
+      r = target.kind === "lava_mail"
+        ? await deliverLavaMail(d.fetch, url, init, d.timeoutMs ?? TIMEOUT_MS.lava_mail)
+        : await deliverPlain(d.fetch, url, init, d.timeoutMs ?? TIMEOUT_MS.default);
     }
-    await d.finish(job.job_id, outcome, status);
-    outcomes[outcome]++;
-  }
+    outcomes[r.outcome]++;
+    await d.finish(job.job_id, r.outcome, r.status);
+  }));
+  const failed = results.find((x): x is PromiseRejectedResult => x.status === "rejected");
+  if (failed) throw failed.reason; // 記録の失敗は、全部のジョブを終えてから知らせる
   return { configured, claimed: jobs.length, outcomes };
 }
 
