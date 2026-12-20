@@ -8,7 +8,7 @@ export const metadata: Metadata = {
   robots: { index: false, follow: false },
   manifest: "/manifest.webmanifest",
   icons: { icon: "/icons/icon-192.png", apple: "/icons/apple-touch-icon.png" },
-  appleWebApp: { capable: true, title: "お部屋", statusBarStyle: "default" },
+  appleWebApp: { capable: true, title: "みんなのお部屋", statusBarStyle: "default" },
   formatDetection: { telephone: false },
 };
 
