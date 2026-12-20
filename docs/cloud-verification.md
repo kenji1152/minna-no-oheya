@@ -228,3 +228,16 @@ npm run cloud:preflight                                    # agent_* の表: ano
 ```
 
 その後（本人接続を試すとき。人の作業）は docs/design.md §15.4・§15.5 と PR の本文の手順。届け先・管理用キーをホストに入れるのは、本番設定の変更なのでケンジの承認後。
+
+### 10.1 0005: AI の返信と停止・退室の競合の修正（PR #16 への Codex P2）
+
+`20261217000005_phase4b_agent_reply_locks.sql` は `agent_reply` の置き換えだけ（表・権限は変わらない。0004 は書き換えない）。0004 まで適用済みの DB に、最後の1本として流す。
+
+```bash
+npm run db:status                                          # pending=20261217000005 だけであること
+npm run db:update -- apply --confirm <ref> --through 20261217000005
+npm run db:update -- apply --confirm <ref>                 # 二度目は「未適用はありません」
+npm run cloud:preflight                                    # NG が無いこと
+```
+
+適用は人の作業（ケンジの承認後）。適用中でも、返信・送信は止めなくてよい（関数の置き換えは1トランザクションで、前後どちらかの版で動く）。

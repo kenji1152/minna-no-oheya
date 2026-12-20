@@ -144,6 +144,8 @@ export const PROBES = {
   "20261217000002": "select to_regclass('public.image_purge_queue') is not null",
   "20261217000003": "select to_regprocedure('public.is_signing_operation()') is not null",
   "20261217000004": "select to_regclass('public.agent_jobs') is not null",
+  // 0005 は agent_reply の置き換えだけ（表は増えない）。置き換え後の関数にある共有ロックを目印にする。
+  "20261217000005": "select coalesce(position('for share of m' in pg_get_functiondef(to_regprocedure('public.agent_reply(text,uuid,text)'))) > 0, false)",
 };
 
 const TRACK_DDL = `
