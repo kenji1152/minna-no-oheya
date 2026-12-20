@@ -150,6 +150,8 @@ export const PROBES = {
   "20261220000001": "select to_regclass('public.agent_limits') is not null",
   // 作業票 #17・PR B（通知）: 端末の登録の表を目印にする
   "20261221000001": "select to_regclass('public.push_subscriptions') is not null",
+  // アイコンの写真（2026-12-21）: 今のアイコンの表を目印にする
+  "20261222000001": "select to_regclass('public.participant_avatars') is not null",
 };
 
 const TRACK_DDL = `

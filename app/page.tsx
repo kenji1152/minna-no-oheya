@@ -2,7 +2,7 @@ import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { signOut } from "./login/actions";
 import { MSG_COLS } from "@/lib/columns";
-import { Chat, type Person, type Msg, type ReadRow, type AgentRow } from "./chat";
+import { Chat, type Person, type Msg, type ReadRow, type AgentRow, type AvatarRow } from "./chat";
 
 export const dynamic = "force-dynamic";
 const INITIAL = 100;
@@ -29,7 +29,7 @@ export default async function Home() {
     );
   }
 
-  const [{ data: people }, { data: authors }, { data: latest }, { data: reads }, { data: agents }] = await Promise.all([
+  const [{ data: people }, { data: authors }, { data: latest }, { data: reads }, { data: agents }, avatars] = await Promise.all([
     supabase.from("participants").select("id, kind, display_name, avatar_key, status").order("display_name"),
     // 無効化・退会した人の過去の投稿にも名前とアイコンを出すため（名前とアイコンだけ。状態などは見えない）
     supabase.from("room_author_profiles").select("id, display_name, avatar_key"),
@@ -38,6 +38,8 @@ export default async function Home() {
     supabase.from("room_read_state").select("participant_id, last_read_seq").eq("room_id", room.id),
     // どの参加者がどの AI か（既読の色。作業票 #17）。古い DB で関数が無ければ空（AI の既読も黒で出る）
     supabase.rpc("room_agents", { p_room_id: room.id }),
+    // アイコンの写真（§18.2）。古い DB で関数が無ければ null（頭文字だけ・変える操作も出さない）
+    supabase.rpc("room_avatars", { p_room_id: room.id }),
   ]);
 
   return (
@@ -48,6 +50,7 @@ export default async function Home() {
       initial={((latest ?? []) as Msg[]).reverse()}
       initialReads={(reads ?? []) as ReadRow[]}
       initialAgents={Array.isArray(agents) ? (agents as AgentRow[]) : []}
+      initialAvatars={!avatars.error && Array.isArray(avatars.data) ? (avatars.data as AvatarRow[]) : null}
       signOutAction={signOut}
     />
   );

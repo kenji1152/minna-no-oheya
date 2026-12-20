@@ -97,6 +97,45 @@ test("既読: 相手が画面を開いて末尾まで見ると、自分の投稿
   assert.equal(await a.page.locator('[data-testid="read-mark"]').count(), 1);
 });
 
+test("既読（2026-12-21）: 他の人の投稿にも出る。数えるのは投稿した本人と自分以外。読み上げは部屋の表示名。左の吹き出しでも時刻のそばに収まる", { skip }, async () => {
+  await db.setup.query("update public.participants set display_name='くろたん' where id=$1", [f.pClaude]);
+  // どの参加者がどの AI か（room_agents の元）。届ける設定は無効のまま
+  await db.setup.query("insert into public.agent_connections (participant_id, agent_key) values ($1,'claude'),($2,'lava') on conflict do nothing", [f.pClaude, f.pLava]);
+  const tag = randomUUID().slice(0, 5);
+  const long = `他の人の投稿-${tag}: ${"とても長い文章です。".repeat(12)}`;
+  const m = await sendAs(f.authB, long);
+  const setRead = (pid, seq) => db.setup.query(
+    "insert into public.room_read_state (room_id, participant_id, last_read_seq) values ($1,$2,$3) on conflict (room_id, participant_id) do update set last_read_seq = greatest(public.room_read_state.last_read_seq, excluded.last_read_seq)",
+    [f.roomA, pid, seq]);
+  await setRead(f.pB, m.seq); // 投稿した本人(B)が読んでいても数えない
+  const a = await login(users[0]);
+  const row = a.page.locator(`.row[data-seq="${m.seq}"]`);
+  await row.waitFor();
+  assert.equal(await row.locator('[data-testid="read-mark"]').count(), 0, "本人と自分しか読んでいなければ出ない");
+  await setRead(f.pClaude, m.seq);
+  await setRead(f.pLava, m.seq);
+  // AI がいる部屋では AI への届けを起こす通信が続くので、networkidle は待たない
+  const p2 = await a.ctx.newPage();
+  await p2.goto(`${base}/`, { waitUntil: "domcontentloaded" });
+  await p2.waitForSelector('[data-testid="chat-log"]');
+  const mark = p2.locator(`.row[data-seq="${m.seq}"] [data-testid="read-mark"]`);
+  await mark.waitFor({ timeout: 10000 });
+  assert.equal(await mark.getAttribute("data-read"), "both");
+  assert.equal(await mark.getAttribute("aria-label"), "くろたんとラバちゃんが既読");
+  // iPhone の幅（390px）で、左側の吹き出しの横に時刻と既読が収まり、はみ出さない
+  const box = await p2.evaluate((seq) => {
+    const r = document.querySelector(`.row[data-seq="${seq}"]`), meta = r.querySelector(".meta"), bub = r.querySelector(".bubble"), log = document.querySelector('[data-testid="chat-log"]');
+    const a = meta.getBoundingClientRect(), b = bub.getBoundingClientRect(), l = log.getBoundingClientRect();
+    return { metaLeft: a.left, metaRight: a.right, bubRight: b.right, logRight: l.right, metaBottom: a.bottom, bubBottom: b.bottom, metaW: a.width };
+  }, m.seq);
+  assert.ok(box.metaLeft >= box.bubRight, "時刻と既読は吹き出しの右");
+  assert.ok(box.metaRight <= box.logRight, "画面からはみ出さない");
+  assert.ok(Math.abs(box.metaBottom - box.bubBottom) <= 6, "吹き出しの下端にそろう");
+  assert.ok(box.metaW < 60, "折り返さず、細い欄に収まる");
+  await db.setup.query("update public.participants set display_name='Claude' where id=$1", [f.pClaude]);
+  await db.setup.query("delete from public.agent_connections where participant_id in ($1,$2)", [f.pClaude, f.pLava]);
+});
+
 test("未読の区切り: 開くと「ここから未読」が出て、そこへ移る。末尾に来るまでは既読を送らない。末尾へ行くと既読になる", { skip }, async () => {
   const b0 = await login(users[1]);
   const start = Number((await db.setup.query("select last_seq s from public.rooms where id=$1", [f.roomA])).rows[0].s);
@@ -305,4 +344,66 @@ test("画像の取り直し: 通信障害で取れなくても、回線が戻る
   await sleep(1200);
   assert.equal(hits, before, "権限なしの写真は、通信が戻っても取りに行かない");
   assert.equal(await b.page.locator('[data-testid="image-denied"]').count(), 1);
+});
+
+test("アイコン（2026-12-21）: 自分と AI のアイコンを写真に変えられ、相手の画面にも開き直さずに出る。256px の JPEG に作り直して送る。古い写真は残らない。頭文字に戻せる", { skip }, async () => {
+  const a = await login(users[0]), b = await login(users[1]);
+  const files = async (pid) => (await db.setup.query("select name, metadata from storage.objects where bucket_id='avatars' and name like $1 order by name", [`${pid}/%`])).rows;
+  const tag = randomUUID().slice(0, 5);
+  await sendAs(f.authA, `アイコンの確認-${tag}`);
+  assert.ok(await hasText(b.page, `アイコンの確認-${tag}`));
+  const memberAvatar = (page, name) => page.locator(".members .member", { hasText: name }).locator('[data-testid="avatar"]');
+  // B の画面では、A のアイコンを変える操作は出ない（人のアイコンは本人だけ）。自分と AI だけ押せる
+  const editable = await b.page.locator('[data-testid="member-edit"]').evaluateAll((els) => els.map((e) => e.getAttribute("data-pid")));
+  assert.deepEqual(editable.sort(), [f.pB, f.pLava, f.pClaude].sort());
+  // A: 自分のアイコンを写真に（横長の PNG → 真ん中の正方形 256px の JPEG）
+  const pick = async (page, pid, png) => {
+    await page.locator('[data-testid="toast"]').waitFor({ state: "detached", timeout: 8000 }); // 前の知らせが消えてから（同じ文の知らせを取り違えない）
+    await page.locator(`[data-testid="member-edit"][data-pid="${pid}"]`).click();
+    await page.locator('[data-testid="avatar-menu"]').waitFor();
+    const chooser = page.waitForEvent("filechooser");
+    await page.locator('[data-testid="avatar-pick"]').click();
+    await (await chooser).setFiles({ name: "photo.png", mimeType: "image/png", buffer: png });
+    await page.locator('[data-testid="toast"]', { hasText: "アイコンを変えました" }).waitFor({ timeout: 15000 });
+  };
+  await pick(a.page, f.pA, makePng(600, 400, [30, 140, 200]));
+  const mine = await files(f.pA);
+  assert.equal(mine.length, 1);
+  assert.equal(mine[0].metadata.mimetype, "image/jpeg");
+  assert.ok(mine[0].metadata.size <= 256 * 1024);
+  const bytes = sim.files.get(`avatars/${mine[0].name}`);
+  assert.deepEqual([...bytes.subarray(0, 3)], [0xff, 0xd8, 0xff], "JPEG");
+  assert.equal(bytes.includes(Buffer.from("Exif")), false, "付加情報（Exif）は残さない");
+  const size = await a.page.evaluate(async (src) => { const i = new Image(); i.src = src; await i.decode(); return [i.naturalWidth, i.naturalHeight]; },
+    await memberAvatar(a.page, "テストA").locator("img").getAttribute("src"));
+  assert.deepEqual(size, [256, 256], "256px の正方形");
+  // B の画面: 開き直さなくても、メンバー一覧と A の投稿の横のアイコンが写真になる
+  await memberAvatar(b.page, "テストA").locator("img").waitFor({ timeout: 10000 });
+  await b.page.locator(".row", { hasText: `アイコンの確認-${tag}` }).locator('[data-testid="avatar"] img').waitFor({ timeout: 10000 });
+  // 差し替えると古い写真は置き場から消える（残るのは今の1枚だけ）
+  await pick(a.page, f.pA, makePng(300, 500, [200, 60, 60]));
+  const after = await files(f.pA);
+  assert.equal(after.length, 1);
+  assert.notEqual(after[0].name, mine[0].name);
+  // A: AI（ラバちゃん）のアイコンも変えられ、B に出る
+  await pick(a.page, f.pLava, makePng(64, 64, [40, 160, 80]));
+  assert.equal((await files(f.pLava)).length, 1);
+  await memberAvatar(b.page, "ラバちゃん").locator("img").waitFor({ timeout: 10000 });
+  // 頭文字に戻す: 置き場は空になり、両方の画面で頭文字に戻る
+  for (const [pid, name] of [[f.pA, "テストA"], [f.pLava, "ラバちゃん"]]) {
+    await a.page.locator('[data-testid="toast"]').waitFor({ state: "detached", timeout: 8000 });
+    await a.page.locator(`[data-testid="member-edit"][data-pid="${pid}"]`).click();
+    await a.page.locator('[data-testid="avatar-reset"]').click();
+    await a.page.locator('[data-testid="toast"]', { hasText: "頭文字のアイコンに戻しました" }).waitFor({ timeout: 15000 });
+    assert.equal((await files(pid)).length, 0);
+    await b.page.waitForFunction((n) => [...document.querySelectorAll(".members .member")].find((m) => m.textContent.includes(n))?.querySelector('[data-avatar="initial"]'), name, { timeout: 10000 });
+  }
+  // GIF は選べない（元の写真の検査）
+  await a.page.locator('[data-testid="toast"]').waitFor({ state: "detached", timeout: 8000 });
+  await a.page.locator(`[data-testid="member-edit"][data-pid="${f.pA}"]`).click();
+  const chooser = a.page.waitForEvent("filechooser");
+  await a.page.locator('[data-testid="avatar-pick"]').click();
+  await (await chooser).setFiles({ name: "x.gif", mimeType: "image/gif", buffer: fakeGifHead() });
+  await a.page.locator('[data-testid="toast"]', { hasText: "JPEG・PNG・WebP" }).waitFor({ timeout: 5000 });
+  assert.equal((await files(f.pA)).length, 0);
 });

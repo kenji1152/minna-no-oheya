@@ -105,6 +105,9 @@ export async function startSimBackend({ db, users, secret = crypto.randomBytes(3
             if (!keys.every((k) => IDENT.test(k))) return send(res, 400, { message: "bad arg" });
             const sql = `select * from public.${name}(${keys.map((k, i) => `${k} := $${i + 1}`).join(", ")})`;
             const rows = await asUser(client, { role: w.role, sub: w.sub }, (c) => c.query(sql, keys.map((k) => args[k])).then((r) => r.rows));
+            // 表を返す関数（returns table / setof）は、本物の PostgREST と同じく配列で返す（例: room_agents・room_avatars）
+            const retset = (await client.query("select bool_or(proretset) s from pg_proc where proname=$1 and pronamespace='public'::regnamespace", [name])).rows[0]?.s;
+            if (retset) return send(res, 200, rows);
             const row = rows[0];
             if (row && Object.keys(row).length === 1 && Object.keys(row)[0] === name) return send(res, 200, row[name]);
             return send(res, 200, row ?? null);
@@ -137,6 +140,14 @@ export async function startSimBackend({ db, users, secret = crypto.randomBytes(3
         const client = await pool.connect();
         const as = (fn) => asUser(client, { role: w.role, sub: w.sub }, fn);
         try {
+          // 一覧（storage-js の list）: POST /object/list/<バケット>。見えるのはRLSで許された行だけ。名前は prefix からの相対
+          if (req.method === "POST" && bucket === "list") {
+            const listBucket = name;
+            const { prefix = "", limit = 100 } = JSON.parse((await readBody(req)) || "{}");
+            const pre = prefix ? `${String(prefix).replace(/\/$/, "")}/` : "";
+            const rows = await as((c) => c.query("select name, created_at from storage.objects where bucket_id=$1 and starts_with(name, $2) order by name limit $3", [listBucket, pre, Math.min(Number(limit) || 100, 1000)]).then((r) => r.rows));
+            return send(res, 200, rows.map((r) => ({ name: r.name.slice(pre.length), id: r.name, created_at: r.created_at })).filter((r) => !r.name.includes("/")));
+          }
           if (req.method === "POST") {
             const buf = await readBodyBuf(req);
             // 本物の storage-api と同じく、multipart でなければ本体そのものと Content-Type・Cache-Control の見出しを使う
@@ -242,7 +253,7 @@ export async function startSimBackend({ db, users, secret = crypto.randomBytes(3
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   const url = `http://127.0.0.1:${server.address().port}`;
   return {
-    url, anonKey, secret, log,
+    url, anonKey, secret, log, files, // files: 置いたファイルの中身（バケット/パス → Buffer）
     async close() {
       clearInterval(timer);
       for (const s of sockets) s.socket.destroy();

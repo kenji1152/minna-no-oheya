@@ -10,6 +10,7 @@ import { checkImage, classifyImageError, downloadImageFresh, IMAGE_BUCKET, IMAGE
 import { canRetract, idsToRefresh, mergeQuoteCache, trackInflight, type InflightMap, pickQuoteSource, quotePreview, RETRACTED_TEXT } from "@/lib/quote";
 import { firstUnreadSeq, mergeReads, readMark, readTarget, type AgentKeyOf } from "@/lib/read-state";
 import { forgetPushDevice } from "@/lib/push-client";
+import { AVATAR_BUCKET, AVATAR_ERROR_TEXT, changeAvatar, checkAvatarSource, clearAvatarOf, encodeAvatar, type AvatarStore } from "@/lib/avatar";
 import { PushToggle } from "./push-toggle";
 
 export type Person = { id: string; kind: "human" | "agent"; display_name: string; avatar_key: string; status: string; former?: boolean };
@@ -19,6 +20,8 @@ export type Msg = {
 };
 export type ReadRow = { participant_id: string; last_read_seq: number };
 export type AgentRow = { participant_id: string; agent_key: "claude" | "lava" };
+/** 今のアイコンの写真（room_avatars）。無い人は頭文字。 */
+export type AvatarRow = { participant_id: string; path: string };
 
 // 開いたままの画面が「権限を失ったこと」に気づくまでの上限の目安（表示中のみ。復帰・送信失敗・認証切れでは即時に確認する）。docs/design.md §12.7
 export const ACCESS_CHECK_MS = 10_000;
@@ -28,10 +31,14 @@ const DISPATCH_POLL_MS = 5 * 60_000;
 const PALETTE = ["#d9822b", "#4a7fb5", "#8a5fb0", "#3f7f5f", "#b5503f", "#6b7b8c"];
 const colorOf = (key: string) => PALETTE[[...key].reduce((a, c) => a + c.charCodeAt(0), 0) % PALETTE.length];
 
-function Avatar({ p, small }: { p: Person; small?: boolean }) {
+// アイコン: 写真があれば写真、無い・取れない・読み込み中は頭文字（今までの表示）。
+function Avatar({ p, small, url }: { p: Person; small?: boolean; url?: string | null }) {
+  const [broken, setBroken] = useState<string | null>(null);
+  const showImg = !!url && broken !== url;
   return (
-    <div className={`avatar${small ? " sm" : ""}`} style={{ background: colorOf(p.avatar_key) }} aria-hidden>
-      {[...p.display_name][0]}
+    <div className={`avatar${small ? " sm" : ""}`} style={{ background: colorOf(p.avatar_key) }} aria-hidden data-testid="avatar" data-avatar={showImg ? "photo" : "initial"}>
+      {/* eslint-disable-next-line @next/next/no-img-element */}
+      {showImg ? <img src={url} alt="" onError={() => setBroken(url)} /> : [...p.display_name][0]}
     </div>
   );
 }
@@ -73,6 +80,8 @@ export function Chat(props: {
   initial: Msg[];
   initialReads: ReadRow[];
   initialAgents?: AgentRow[];
+  /** null: 古い DB でアイコンの写真が使えない（頭文字だけ・変える操作も出さない） */
+  initialAvatars?: AvatarRow[] | null;
   signOutAction: () => Promise<void>;
 }) {
   const { room, meId, people } = props;
@@ -97,6 +106,10 @@ export function Chat(props: {
   const agentKeys: AgentKeyOf = useMemo(() => new Map(agentRows.map((a) => [a.participant_id, a.agent_key])), [agentRows]);
   const agentKeysRef = useRef(agentKeys);
   useEffect(() => { agentKeysRef.current = agentKeys; }, [agentKeys]);
+  // アイコンの写真（§18.2）。取れなければ頭文字のまま。avatarsReady: この DB で写真が使えるか（変える操作を出すか）
+  const [avatarRows, setAvatarRows] = useState<AvatarRow[]>(props.initialAvatars ?? []);
+  const [avatarsReady, setAvatarsReady] = useState(Array.isArray(props.initialAvatars));
+  const [avatarUrls, setAvatarUrls] = useState<Record<string, string>>({}); // 写真のパス → 端末の中だけの URL
   const [extra, setExtra] = useState<Record<string, Msg>>({}); // 引用元のうち、いま読み込んでいる範囲の外にあるもの
   const myRead0 = props.initialReads.find((r) => r.participant_id === meId)?.last_read_seq ?? 0;
   const [readBase, setReadBase] = useState(myRead0); // 「ここから未読」の基準（画面を開いた時／裏から戻った時の自分の既読位置）
@@ -129,12 +142,19 @@ export function Chat(props: {
     if (data !== meId) await lock();
   }, [supabase, meId, lock]);
 
+  // アイコンの写真の一覧を取り直す（開いたとき・再接続・復帰・ほかの人が変えた知らせ）。取れなければ今の表示のまま。
+  const fetchAvatars = useCallback(async () => {
+    const av = await supabase.rpc("room_avatars", { p_room_id: room.id });
+    if (!av.error && Array.isArray(av.data)) { setAvatarRows(av.data as AvatarRow[]); setAvatarsReady(true); }
+  }, [supabase, room.id]);
+
   const fetchReads = useCallback(async () => {
     const { data, error } = await supabase.from("room_read_state").select("participant_id, last_read_seq").eq("room_id", room.id);
     if (!error && data) setReads((rs) => mergeReads(rs, data as ReadRow[])); // 最大値で取り込む（古い応答で後戻りしない）
     const ag = await supabase.rpc("room_agents", { p_room_id: room.id });
     if (!ag.error && Array.isArray(ag.data)) setAgentRows(ag.data as AgentRow[]);
-  }, [supabase, room.id]);
+    await fetchAvatars();
+  }, [supabase, room.id, fetchAvatars]);
 
   // AI に届ける処理（/api/agent-dispatch）を起こす（作業票 #17）。届けるかどうか・まとめ方・上限は DB が決めるので、
   // ここは「起こすだけ」。続けて呼ばれても 15 秒に1回にまとめる（最後の1回は必ず後で起こす）。設定の無い環境では何もしない。
@@ -164,6 +184,77 @@ export function Chat(props: {
       return data ? { kind: "ok", blob: data } : { kind: "retry" };
     } catch { return { kind: "retry" }; } // fetch自体が投げた＝通信できなかった
   }, [supabase]);
+
+  // ---- アイコンの写真（§18.2）。非公開の置き場から、ログイン中の自分の権限でキャッシュせずに取る（公開URL・署名URLは作らない）
+  const avatarOf = useMemo(() => new Map(avatarRows.map((r) => [r.participant_id, r.path])), [avatarRows]);
+  const avatarRowsRef = useRef(avatarRows);
+  avatarRowsRef.current = avatarRows;
+  const avatarUrlsRef = useRef<Record<string, string>>({});
+  const avatarLoadingRef = useRef(new Set<string>());
+  useEffect(() => {
+    const want = new Set(avatarRows.map((r) => r.path));
+    const cur = avatarUrlsRef.current;
+    const kept: Record<string, string> = {};
+    let dropped = false;
+    for (const [path, url] of Object.entries(cur)) {
+      if (want.has(path)) kept[path] = url; else { URL.revokeObjectURL(url); dropped = true; } // 差し替え・戻したものは端末からも解放する
+    }
+    if (dropped) { avatarUrlsRef.current = kept; setAvatarUrls(kept); }
+    for (const path of want) {
+      if (kept[path] || avatarLoadingRef.current.has(path)) continue;
+      avatarLoadingRef.current.add(path);
+      void Promise.resolve(downloadImageFresh(supabase.storage.from(AVATAR_BUCKET), path)).then(({ data, error }) => {
+        // 取れなければ頭文字のまま（通信復帰・再表示の imgTick で取り直す）
+        if (error || !data || !avatarRowsRef.current.some((r) => r.path === path)) return;
+        avatarUrlsRef.current = { ...avatarUrlsRef.current, [path]: URL.createObjectURL(data) };
+        setAvatarUrls(avatarUrlsRef.current);
+      }).catch(() => {}).finally(() => { avatarLoadingRef.current.delete(path); });
+    }
+  }, [avatarRows, supabase, imgTick]);
+  useEffect(() => () => { for (const u of Object.values(avatarUrlsRef.current)) URL.revokeObjectURL(u); }, []);
+  const urlOf = (pid: string) => { const path = avatarOf.get(pid); return path ? avatarUrls[path] ?? null : null; };
+
+  const avatarStore: AvatarStore = useMemo(() => {
+    const b = supabase.storage.from(AVATAR_BUCKET);
+    return {
+      upload: (path, body, o) => b.upload(path, body, o),
+      list: (folder) => b.list(folder, { limit: 100 }),
+      remove: (paths) => b.remove(paths),
+      setAvatar: (pid, path) => supabase.rpc("set_avatar", { p_participant: pid, p_path: path }),
+      clearAvatar: (pid) => supabase.rpc("clear_avatar", { p_participant: pid }),
+    };
+  }, [supabase]);
+  const [avatarMenu, setAvatarMenu] = useState<string | null>(null); // アイコンの操作を開いている参加者
+  const [avatarBusy, setAvatarBusy] = useState(false);
+  const avatarFileRef = useRef<HTMLInputElement>(null);
+  const avatarTargetRef = useRef<string | null>(null);
+  // 変えられるのは自分と、同じ部屋の AI（判定は DB が行う。ここは操作を出すかどうかだけ）
+  const canEditAvatar = (p: Person) => avatarsReady && !p.former && (p.id === meId || p.kind === "agent");
+  const pickAvatar = async (file: File | undefined) => {
+    const target = avatarTargetRef.current;
+    if (avatarFileRef.current) avatarFileRef.current.value = "";
+    if (!file || !target) return;
+    const chk = checkAvatarSource(file.size, new Uint8Array(await file.slice(0, 16).arrayBuffer()));
+    if (!chk.ok) { flashNotice(AVATAR_ERROR_TEXT[chk.reason]); return; }
+    setAvatarBusy(true);
+    try {
+      const jpeg = await encodeAvatar(file); // 256px の正方形の JPEG に作り直す（付加情報は残らない）
+      if (!jpeg) { flashNotice(AVATAR_ERROR_TEXT.decode); return; }
+      const r = await changeAvatar(avatarStore, target, jpeg);
+      if (!r.ok) { flashNotice(AVATAR_ERROR_TEXT[r.reason]); if (r.reason === "denied") void verifyAccess(); return; }
+      await fetchAvatars();
+      flashNotice("アイコンを変えました");
+    } finally { setAvatarBusy(false); }
+  };
+  const resetAvatar = async (pid: string) => {
+    setAvatarBusy(true);
+    try {
+      const r = await clearAvatarOf(avatarStore, pid);
+      if (!r.ok) { flashNotice(AVATAR_ERROR_TEXT[r.reason]); if (r.reason === "denied") void verifyAccess(); return; }
+      await fetchAvatars();
+      flashNotice("頭文字のアイコンに戻しました");
+    } finally { setAvatarBusy(false); }
+  };
 
   // 取り消した画像の実ファイルを消す（送信者本人の権限）。消えたことをDBが確かめてから宿題を外す。失敗しても次回の起動で再試行する。
   const purgeRef = useRef(false);
@@ -235,6 +326,7 @@ export function Chat(props: {
   );
   const snap = ctl.snapshot();
   const byId = useMemo(() => new Map(people.map((p) => [p.id, p])), [people]);
+  const nameOf = useCallback((id: string) => byId.get(id)?.display_name, [byId]); // 既読の読み上げに使う表示名
 
   // 受信: 自分宛ての非公開Broadcast（member:<自分のID>。本文なし）は「取り直しの合図」。表示は常にDBから取った行だけ。
   // 通知はサーバーが送信の瞬間に「有効なメンバー」だけの宛先へ送る。無効化されると、この購読には何も届かなくなる（§12.7）。
@@ -265,6 +357,11 @@ export function Chat(props: {
           setReads((rs) => mergeReads(rs, [row]));
           // AI が読んだ・返信した（返信でも AI の既読が進む）: 待っていた続きの依頼があれば届ける（作業票 #17）
           if (agentKeysRef.current.has(p.participant_id)) kickDispatch();
+        })
+        // アイコン: 誰かが変えた・戻した（本文なし）。一覧を取り直す
+        .on("broadcast", { event: "avatar_changed" }, ({ payload }) => {
+          if ((payload as { room_id?: unknown }).room_id !== room.id) return;
+          void fetchAvatars();
         })
         .subscribe((status) => {
           if (status === "SUBSCRIBED") { void verifyAccess(); void ctl.sync(); void fetchReads(); void refreshExtra(); setReadTick((t) => t + 1); setImgTick((t) => t + 1); } // 初回接続・再接続のたびに確認して取り直す
@@ -297,7 +394,7 @@ export function Chat(props: {
       window.removeEventListener("pageshow", online);
       if (channel) void supabase.removeChannel(channel);
     };
-  }, [supabase, room.id, meId, ctl, verifyAccess, lock, fetchReads, refreshExtra, kickDispatch]);
+  }, [supabase, room.id, meId, ctl, verifyAccess, lock, fetchReads, fetchAvatars, refreshExtra, kickDispatch]);
 
   // キーボードで送信欄が隠れないよう、見えている高さに合わせる（iOSはvisualViewportだけが縮む）。
   useEffect(() => {
@@ -519,14 +616,37 @@ export function Chat(props: {
         <form action={async () => { await forgetPushDevice(supabase).catch(() => {}); await props.signOutAction(); }}><button className="link" type="submit">ログアウト</button></form>
       </header>
       <div className="members" aria-label="メンバー">
-        {people.filter((p) => !p.former).map((p) => (
-          <div className="member" key={p.id}>
-            <Avatar p={p} small />
-            <span>{p.display_name}</span>
-            {p.kind === "agent" && p.status === "unconnected" && <small>未接続</small>}
-          </div>
-        ))}
+        {people.filter((p) => !p.former).map((p) => {
+          const inner = (
+            <>
+              <Avatar p={p} small url={urlOf(p.id)} />
+              <span>{p.display_name}</span>
+              {p.kind === "agent" && p.status === "unconnected" && <small>未接続</small>}
+            </>
+          );
+          // 自分と AI は、押すとアイコンを変える操作が開く
+          return canEditAvatar(p) ? (
+            <button type="button" className="member" key={p.id} data-testid="member-edit" data-pid={p.id} aria-haspopup="true" aria-expanded={avatarMenu === p.id}
+              aria-label={`${p.display_name}のアイコンを変える`} onClick={() => setAvatarMenu((m) => (m === p.id ? null : p.id))}>
+              {inner}
+            </button>
+          ) : <div className="member" key={p.id}>{inner}</div>;
+        })}
       </div>
+      <input ref={avatarFileRef} type="file" hidden data-testid="avatar-input" accept="image/jpeg,image/png,image/webp" onChange={(e) => void pickAvatar(e.target.files?.[0])} />
+      {avatarMenu && byId.get(avatarMenu) && (() => {
+        const p = byId.get(avatarMenu)!;
+        return (
+          <div className="avatar-menu" role="group" data-testid="avatar-menu" aria-label={`${p.display_name}のアイコン`}>
+            <span>{p.id === meId ? "自分のアイコン" : `${p.display_name}のアイコン`}</span>
+            {/* ファイルを選ぶ画面は、押した操作の中で開く（iPhone の決まり） */}
+            <button type="button" data-testid="avatar-pick" disabled={avatarBusy} onClick={() => { avatarTargetRef.current = p.id; setAvatarMenu(null); avatarFileRef.current?.click(); }}>写真を選ぶ</button>
+            {avatarOf.has(p.id) && <button type="button" data-testid="avatar-reset" disabled={avatarBusy} onClick={() => { setAvatarMenu(null); void resetAvatar(p.id); }}>頭文字に戻す</button>}
+            <button type="button" onClick={() => setAvatarMenu(null)}>やめる</button>
+          </div>
+        );
+      })()}
+      {avatarBusy && <div className="toast" role="status" data-testid="avatar-busy">アイコンを変えています…</div>}
       {snap.syncError && (
         <div className="banner" role="alert">
           最新の内容を取得できていません。
@@ -553,7 +673,7 @@ export function Chat(props: {
               {sep}
               {firstUnread === m.seq && <div className="unread-divider" data-testid="unread-divider" role="separator">ここから未読</div>}
               <div className={`row ${mine ? "me" : ""}${flashId === m.id ? " flash" : ""}`} data-mid={m.id} data-seq={m.seq}>
-                {!mine && p && <Avatar p={p} />}
+                {!mine && p && <Avatar p={p} url={urlOf(p.id)} />}
                 <div className="bubble-wrap" onClick={(e) => { e.stopPropagation(); if (!m.deleted_at) { setSelectedId(selected ? null : m.id); setConfirmId(null); } }}>
                   {!mine && <span className="who">{p?.display_name ?? "不明"}</span>}
                   {content(m, m.reply_to_id)}
@@ -573,8 +693,8 @@ export function Chat(props: {
                 </div>
                 <span className="meta">
                   {(() => {
-                    const mark = readMark(m, meId, reads, agentKeys);
-                    // 見た目は「既読」の2文字と色。読み上げは誰が読んだか（色だけに頼らない）
+                    const mark = readMark(m, meId, reads, agentKeys, nameOf);
+                    // 見た目は「既読」の2文字と色。読み上げは誰が読んだか（色だけに頼らない）。自分の投稿に限らず、どの投稿にも出す
                     return mark && <span className={`read ${mark.kind}`} data-testid="read-mark" data-read={mark.kind} role="img" aria-label={mark.label} title={mark.label}>既読<br /></span>;
                   })()}
                   {formatTimeJst(m.created_at)}

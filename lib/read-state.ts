@@ -55,26 +55,35 @@ export type AgentKeyOf = ReadonlyMap<string, "claude" | "lava">;
 export type ReadKind = "both" | "claude" | "lava" | "human";
 export type ReadMark = { kind: ReadKind; label: string };
 
+/** 参加者の ID → 表示名（読み上げの文に使う）。分からなければ undefined。 */
+export type NameOf = (participantId: string) => string | undefined;
+
 /**
- * 自分の投稿の既読の印。投稿ごとに「この投稿まで読んだ人（自分以外）」から決める。誰も読んでいなければ null。
+ * 投稿の既読の印（2026-12-21: 自分の投稿だけでなく、どの投稿にも出す）。
+ * 数えるのは「投稿した本人」と「見ている自分」以外で、その投稿まで読んだ人。誰も読んでいなければ null。
  *  - 二人の AI が読んだ → 赤 / Claude だけ → 紫 / ラバちゃんだけ → 緑 / 人だけ → 黒。人と AI の両方なら AI の色。
- *  - 色だけに頼らない: label は読み上げ用の文（「Claude が既読」など）。
- * 他人の投稿・取り消した投稿には出さない（今までの showRead と同じ）。
+ *  - 色だけに頼らない: label は読み上げ用の文。AI の名前は部屋の表示名から作る（固定の文字にしない）。
+ * 取り消した投稿には出さない。
  */
-export function readMark(m: ReadMsg, meId: string, states: readonly { participant_id: string; last_read_seq: number }[], agents: AgentKeyOf): ReadMark | null {
-  if (m.sender_id !== meId || m.deleted_at) return null;
-  let claude = false, lava = false, human = false;
+export function readMark(
+  m: ReadMsg, meId: string, states: readonly { participant_id: string; last_read_seq: number }[], agents: AgentKeyOf, nameOf?: NameOf,
+): ReadMark | null {
+  if (m.deleted_at) return null;
+  const claude: string[] = [], lava: string[] = [];
+  let human = false;
+  const name = (id: string) => { const n = nameOf?.(id)?.trim(); return n ? n : "AI"; };
   for (const s of states) {
-    if (s.participant_id === meId || s.last_read_seq < m.seq) continue;
+    if (s.participant_id === meId || s.participant_id === m.sender_id || s.last_read_seq < m.seq) continue;
     const k = agents.get(s.participant_id);
-    if (k === "claude") claude = true;
-    else if (k === "lava") lava = true;
+    if (k === "claude") claude.push(name(s.participant_id));
+    else if (k === "lava") lava.push(name(s.participant_id));
     else human = true;
   }
   const also = human ? "・メンバーも既読" : "";
-  if (claude && lava) return { kind: "both", label: `Claude とラバちゃんが既読${also}` };
-  if (claude) return { kind: "claude", label: `Claude が既読${also}` };
-  if (lava) return { kind: "lava", label: `ラバちゃんが既読${also}` };
+  const who = [...claude, ...lava].join("と");
+  if (claude.length && lava.length) return { kind: "both", label: `${who}が既読${also}` };
+  if (claude.length) return { kind: "claude", label: `${who}が既読${also}` };
+  if (lava.length) return { kind: "lava", label: `${who}が既読${also}` };
   if (human) return { kind: "human", label: "既読" };
   return null;
 }
