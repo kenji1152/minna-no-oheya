@@ -345,3 +345,65 @@ test("画像の取り直し: 通信障害で取れなくても、回線が戻る
   assert.equal(hits, before, "権限なしの写真は、通信が戻っても取りに行かない");
   assert.equal(await b.page.locator('[data-testid="image-denied"]').count(), 1);
 });
+
+test("アイコン（2026-12-21）: 自分と AI のアイコンを写真に変えられ、相手の画面にも開き直さずに出る。256px の JPEG に作り直して送る。古い写真は残らない。頭文字に戻せる", { skip }, async () => {
+  const a = await login(users[0]), b = await login(users[1]);
+  const files = async (pid) => (await db.setup.query("select name, metadata from storage.objects where bucket_id='avatars' and name like $1 order by name", [`${pid}/%`])).rows;
+  const tag = randomUUID().slice(0, 5);
+  await sendAs(f.authA, `アイコンの確認-${tag}`);
+  assert.ok(await hasText(b.page, `アイコンの確認-${tag}`));
+  const memberAvatar = (page, name) => page.locator(".members .member", { hasText: name }).locator('[data-testid="avatar"]');
+  // B の画面では、A のアイコンを変える操作は出ない（人のアイコンは本人だけ）。自分と AI だけ押せる
+  const editable = await b.page.locator('[data-testid="member-edit"]').evaluateAll((els) => els.map((e) => e.getAttribute("data-pid")));
+  assert.deepEqual(editable.sort(), [f.pB, f.pLava, f.pClaude].sort());
+  // A: 自分のアイコンを写真に（横長の PNG → 真ん中の正方形 256px の JPEG）
+  const pick = async (page, pid, png) => {
+    await page.locator('[data-testid="toast"]').waitFor({ state: "detached", timeout: 8000 }); // 前の知らせが消えてから（同じ文の知らせを取り違えない）
+    await page.locator(`[data-testid="member-edit"][data-pid="${pid}"]`).click();
+    await page.locator('[data-testid="avatar-menu"]').waitFor();
+    const chooser = page.waitForEvent("filechooser");
+    await page.locator('[data-testid="avatar-pick"]').click();
+    await (await chooser).setFiles({ name: "photo.png", mimeType: "image/png", buffer: png });
+    await page.locator('[data-testid="toast"]', { hasText: "アイコンを変えました" }).waitFor({ timeout: 15000 });
+  };
+  await pick(a.page, f.pA, makePng(600, 400, [30, 140, 200]));
+  const mine = await files(f.pA);
+  assert.equal(mine.length, 1);
+  assert.equal(mine[0].metadata.mimetype, "image/jpeg");
+  assert.ok(mine[0].metadata.size <= 256 * 1024);
+  const bytes = sim.files.get(`avatars/${mine[0].name}`);
+  assert.deepEqual([...bytes.subarray(0, 3)], [0xff, 0xd8, 0xff], "JPEG");
+  assert.equal(bytes.includes(Buffer.from("Exif")), false, "付加情報（Exif）は残さない");
+  const size = await a.page.evaluate(async (src) => { const i = new Image(); i.src = src; await i.decode(); return [i.naturalWidth, i.naturalHeight]; },
+    await memberAvatar(a.page, "テストA").locator("img").getAttribute("src"));
+  assert.deepEqual(size, [256, 256], "256px の正方形");
+  // B の画面: 開き直さなくても、メンバー一覧と A の投稿の横のアイコンが写真になる
+  await memberAvatar(b.page, "テストA").locator("img").waitFor({ timeout: 10000 });
+  await b.page.locator(".row", { hasText: `アイコンの確認-${tag}` }).locator('[data-testid="avatar"] img').waitFor({ timeout: 10000 });
+  // 差し替えると古い写真は置き場から消える（残るのは今の1枚だけ）
+  await pick(a.page, f.pA, makePng(300, 500, [200, 60, 60]));
+  const after = await files(f.pA);
+  assert.equal(after.length, 1);
+  assert.notEqual(after[0].name, mine[0].name);
+  // A: AI（ラバちゃん）のアイコンも変えられ、B に出る
+  await pick(a.page, f.pLava, makePng(64, 64, [40, 160, 80]));
+  assert.equal((await files(f.pLava)).length, 1);
+  await memberAvatar(b.page, "ラバちゃん").locator("img").waitFor({ timeout: 10000 });
+  // 頭文字に戻す: 置き場は空になり、両方の画面で頭文字に戻る
+  for (const [pid, name] of [[f.pA, "テストA"], [f.pLava, "ラバちゃん"]]) {
+    await a.page.locator('[data-testid="toast"]').waitFor({ state: "detached", timeout: 8000 });
+    await a.page.locator(`[data-testid="member-edit"][data-pid="${pid}"]`).click();
+    await a.page.locator('[data-testid="avatar-reset"]').click();
+    await a.page.locator('[data-testid="toast"]', { hasText: "頭文字のアイコンに戻しました" }).waitFor({ timeout: 15000 });
+    assert.equal((await files(pid)).length, 0);
+    await b.page.waitForFunction((n) => [...document.querySelectorAll(".members .member")].find((m) => m.textContent.includes(n))?.querySelector('[data-avatar="initial"]'), name, { timeout: 10000 });
+  }
+  // GIF は選べない（元の写真の検査）
+  await a.page.locator('[data-testid="toast"]').waitFor({ state: "detached", timeout: 8000 });
+  await a.page.locator(`[data-testid="member-edit"][data-pid="${f.pA}"]`).click();
+  const chooser = a.page.waitForEvent("filechooser");
+  await a.page.locator('[data-testid="avatar-pick"]').click();
+  await (await chooser).setFiles({ name: "x.gif", mimeType: "image/gif", buffer: fakeGifHead() });
+  await a.page.locator('[data-testid="toast"]', { hasText: "JPEG・PNG・WebP" }).waitFor({ timeout: 5000 });
+  assert.equal((await files(f.pA)).length, 0);
+});

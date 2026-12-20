@@ -30,6 +30,15 @@ button { font: inherit; }
 .members { display: flex; gap: 12px; padding: 8px 14px; overflow-x: auto; border-bottom: 1px solid var(--line); font-size: 12px; }
 .member { display: grid; justify-items: center; gap: 2px; min-width: 56px; }
 .member small { color: var(--muted); font-size: 10px; }
+/* アイコンの写真（§18.2）。押せるメンバー（自分・AI）はボタン */
+button.member { background: none; border: 0; padding: 0; font: inherit; font-size: 12px; color: var(--ink); cursor: pointer; }
+button.member:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
+.avatar { overflow: hidden; }
+.avatar img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.avatar-menu { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 8px 14px; border-bottom: 1px solid var(--line); font-size: 13px; }
+.avatar-menu span { color: var(--muted); margin-right: auto; }
+.avatar-menu button { border: 1px solid var(--line); background: #fff; color: var(--ink); border-radius: 8px; padding: 6px 10px; font-size: 13px; }
+.avatar-menu button:disabled { opacity: .5; }
 .log { flex: 1; overflow-y: auto; padding: 12px 10px; -webkit-overflow-scrolling: touch; }
 .day { text-align: center; color: var(--muted); font-size: 12px; margin: 12px 0 8px; }
 .row { display: flex; gap: 8px; margin: 6px 0; align-items: flex-end; }
