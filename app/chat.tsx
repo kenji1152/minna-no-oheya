@@ -621,7 +621,8 @@ export function Chat(props: {
             <>
               <Avatar p={p} small url={urlOf(p.id)} />
               <span>{p.display_name}</span>
-              {p.kind === "agent" && p.status === "unconnected" && <small>未接続</small>}
+              {/* AI の status は DB の制約でいつも unconnected。つながり（room_agents）で決める */}
+              {p.kind === "agent" && !agentKeys.has(p.id) && <small data-testid="unconnected">未接続</small>}
             </>
           );
           // 自分と AI は、押すとアイコンを変える操作が開く

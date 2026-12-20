@@ -136,6 +136,28 @@ test("既読（2026-12-21）: 他の人の投稿にも出る。数えるのは�
   await db.setup.query("delete from public.agent_connections where participant_id in ($1,$2)", [f.pClaude, f.pLava]);
 });
 
+test("未接続の表示（2026-12-21）: つながっている AI（room_agents にいる）には出ない。つながっていない AI には出る", { skip }, async () => {
+  // AI の status は DB の制約でいつも unconnected。表示はつながり（agent_connections → room_agents）で決める
+  await db.setup.query("insert into public.agent_connections (participant_id, agent_key) values ($1,'claude') on conflict do nothing", [f.pClaude]);
+  await db.setup.query("delete from public.agent_connections where participant_id=$1", [f.pLava]);
+  const a = await login(users[0]);
+  const members = () => a.page.evaluate(() => Object.fromEntries([...document.querySelectorAll(".members .member")].map((el) => [
+    el.querySelector("span")?.textContent ?? "", !!el.querySelector('[data-testid="unconnected"]')])));
+  await a.page.waitForFunction(() => document.querySelectorAll(".members .member").length > 0);
+  const names = (await db.setup.query("select id, display_name from public.participants where id in ($1,$2)", [f.pClaude, f.pLava])).rows;
+  const nameOf = (id) => names.find((r) => r.id === id).display_name;
+  // room_agents の取得は画面を開いた後にも走るので、表示が落ち着くまで待つ
+  await a.page.waitForFunction((n) => {
+    const el = [...document.querySelectorAll(".members .member")].find((e) => e.querySelector("span")?.textContent === n);
+    return el && !el.querySelector('[data-testid="unconnected"]');
+  }, nameOf(f.pClaude), { timeout: 10000 });
+  const shown = await members();
+  assert.equal(shown[nameOf(f.pClaude)], false, "つながっている AI には「未接続」を出さない");
+  assert.equal(shown[nameOf(f.pLava)], true, "つながっていない AI には「未接続」を出す");
+  assert.equal(Object.entries(shown).filter(([, v]) => v).length, 1, "人間には出ない");
+  await db.setup.query("delete from public.agent_connections where participant_id=$1", [f.pClaude]);
+});
+
 test("未読の区切り: 開くと「ここから未読」が出て、そこへ移る。末尾に来るまでは既読を送らない。末尾へ行くと既読になる", { skip }, async () => {
   const b0 = await login(users[1]);
   const start = Number((await db.setup.query("select last_seq s from public.rooms where id=$1", [f.roomA])).rows[0].s);
