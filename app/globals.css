@@ -137,9 +137,14 @@ button.member:focus-visible { outline: 2px solid var(--accent); outline-offset: 
 .rooms.drawer { border-bottom: 1px solid var(--line); padding: 6px 10px 10px; max-height: 60vh; overflow-y: auto; }
 .rooms ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
 .room-item { width: 100%; display: flex; align-items: center; gap: 8px; text-align: left; background: none; border: 0; border-radius: 8px; padding: 9px 10px; font: inherit; color: var(--ink); cursor: pointer; }
-.room-item span:first-child { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.room-item .room-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .room-item:hover { background: var(--bg); }
 .room-item.current { background: #e3efe7; font-weight: 600; }
+.room-item.sub { padding-left: 14px; font-size: 13px; }
+.room-branch { flex: none; color: var(--muted); font-size: 11px; }
+.room-form input, .room-form select { width: 100%; min-width: 0; box-sizing: border-box; }
+.room-form label, .room-form { min-width: 0; }
+.room-form select { font-size: 16px; padding: 7px 8px; border-radius: 10px; border: 1px solid var(--line); background: #fff; color: var(--ink); }
 .rooms-btns { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
 .rooms-btns button { border: 1px solid var(--accent); background: #fff; color: var(--accent); border-radius: 8px; padding: 6px 10px; font-size: 13px; }
 .rooms-btns button.quiet { border-color: var(--line); color: var(--muted); }

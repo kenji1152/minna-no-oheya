@@ -155,7 +155,7 @@ export const PROBES = {
   // 黒板（2026-12-22）: 黒板の表を目印にする
   "20261223000001": "select to_regclass('public.board_notes') is not null",
   // プロジェクトごとのお部屋（2026-12-22）: 部屋を作る関数を目印にする
-  "20261224000001": "select to_regprocedure('public.create_room(text,uuid)') is not null",
+  "20261224000001": "select to_regprocedure('public.move_room(uuid,uuid)') is not null",
 };
 
 const TRACK_DDL = `

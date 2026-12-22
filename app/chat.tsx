@@ -12,7 +12,7 @@ import { firstUnreadSeq, mergeReads, readMark, readTarget, type AgentKeyOf } fro
 import { forgetPushDevice } from "@/lib/push-client";
 import { AVATAR_BUCKET, AVATAR_ERROR_TEXT, changeAvatar, checkAvatarSource, clearAvatarOf, encodeAvatar, type AvatarStore } from "@/lib/avatar";
 import { BOARD_WIDE_QUERY, BOARD_LEN, boardErrorText, checkNote, cleanNote, draftFrom, shortDay, splitBoard, suggestionIn, type BoardNote } from "@/lib/board";
-import { checkRoomName, cleanRoomName, findRoomByName, otherUnread, ROOM_NAME_LEN, roomErrorText, roomHref, roomSuggestionIn, unreadLabel, type RoomRow } from "@/lib/rooms";
+import { checkRoomName, cleanRoomName, findRoomByName, hasSubRooms, otherUnread, ROOM_NAME_LEN, roomErrorText, roomHref, roomSuggestionIn, roomTitle, roomTree, topRooms, unreadLabel, type RoomRow } from "@/lib/rooms";
 import { PushToggle } from "./push-toggle";
 
 export type Person = { id: string; kind: "human" | "agent"; display_name: string; avatar_key: string; status: string; former?: boolean };
@@ -135,7 +135,8 @@ export function Chat(props: {
   const [roomRows, setRoomRows] = useState<RoomRow[] | null>(props.initialRooms ?? null);
   const [roomName, setRoomName] = useState(room.name);
   const [roomsOpen, setRoomsOpen] = useState(false); // 狭い画面: 部屋の一覧を開いているか
-  const [roomForm, setRoomForm] = useState<{ mode: "new" | "rename"; text: string } | null>(null);
+  // parent: 置き場所（大きなお部屋の id。"" はいちばん上）
+  const [roomForm, setRoomForm] = useState<{ mode: "new" | "rename"; text: string; parent: string } | null>(null);
   const [roomBusy, setRoomBusy] = useState(false);
   const [extra, setExtra] = useState<Record<string, Msg>>({}); // 引用元のうち、いま読み込んでいる範囲の外にあるもの
   const myRead0 = props.initialReads.find((r) => r.participant_id === meId)?.last_read_seq ?? 0;
@@ -326,11 +327,22 @@ export function Chat(props: {
 
   // ---- 部屋（§20）。開くのは画面ごと読み直す（その部屋の投稿・黒板・既読を最初から取る）
   const openRoom = (id: string) => { if (id !== room.id) location.assign(roomHref(id)); else setRoomsOpen(false); };
-  const createRoom = async (name: string) => {
+  // parentName: 提案の「親 ＞ 子」のように、親を名前で指すとき。その名前の部屋が無ければ、先に親をいちばん上に作る。
+  const createRoom = async (name: string, parent: string | null, parentName?: string | null) => {
     if (checkRoomName(name) !== "ok" || roomBusy) return;
     setRoomBusy(true);
     try {
-      const { data, error } = await supabase.rpc("create_room", { p_name: cleanRoomName(name), p_from_room: room.id });
+      let p = parent;
+      if (parentName) {
+        const had = roomRows ? findRoomByName(roomRows, parentName) : undefined;
+        if (had) p = had.parent_id ?? had.id; // 小部屋を指していたら、その親の中に
+        else {
+          const made = await supabase.rpc("create_room", { p_name: cleanRoomName(parentName), p_from_room: room.id });
+          if (made.error) { flashNotice(roomErrorText(made.error)); return; }
+          p = String(made.data);
+        }
+      }
+      const { data, error } = await supabase.rpc("create_room", { p_name: cleanRoomName(name), p_from_room: room.id, p_parent: p || null });
       if (error) {
         const same = error.code === "23505" && roomRows ? findRoomByName(roomRows, name) : undefined;
         if (same) { flashNotice("同じ名前のお部屋があるので、そちらを開きます"); openRoom(same.id); return; }
@@ -340,15 +352,24 @@ export function Chat(props: {
       location.assign(roomHref(String(data)));
     } catch { flashNotice(roomErrorText(null)); } finally { setRoomBusy(false); }
   };
-  const renameRoom = async (name: string) => {
+  // 名前と置き場所を変える（変わったほうだけ）
+  const saveRoom = async (name: string, parent: string) => {
     if (checkRoomName(name) !== "ok" || roomBusy) return;
+    const cur = roomRows?.find((r) => r.id === room.id);
     setRoomBusy(true);
     try {
-      const { error } = await supabase.rpc("rename_room", { p_room_id: room.id, p_name: cleanRoomName(name) });
-      if (error) { flashNotice(roomErrorText(error).replace("作れませんでした", "名前を変えられませんでした")); if (error.code === "42501") void verifyAccess(); return; }
-      setRoomForm(null); setRoomName(cleanRoomName(name)); flashNotice("お部屋の名前を変えました");
+      if (cleanRoomName(name) !== roomName) {
+        const { error } = await supabase.rpc("rename_room", { p_room_id: room.id, p_name: cleanRoomName(name) });
+        if (error) { flashNotice(roomErrorText(error).replace("作れませんでした", "名前を変えられませんでした")); if (error.code === "42501") void verifyAccess(); return; }
+        setRoomName(cleanRoomName(name));
+      }
+      if (cur && parent !== (cur.parent_id ?? "")) {
+        const { error } = await supabase.rpc("move_room", { p_room_id: room.id, p_parent: parent || null });
+        if (error) { flashNotice(roomErrorText(error).replace("作れませんでした", "置き場所を変えられませんでした")); if (error.code === "42501") void verifyAccess(); return; }
+      }
+      setRoomForm(null); flashNotice("お部屋を変えました");
       await fetchRooms();
-    } catch { flashNotice("お部屋の名前を変えられませんでした。通信を確かめてもう一度お試しください"); } finally { setRoomBusy(false); }
+    } catch { flashNotice("お部屋を変えられませんでした。通信を確かめてもう一度お試しください"); } finally { setRoomBusy(false); }
   };
 
   // 取り消した画像の実ファイルを消す（送信者本人の権限）。消えたことをDBが確かめてから宿題を外す。失敗しても次回の起動で再試行する。
@@ -737,7 +758,7 @@ export function Chat(props: {
             </button>
           );
         })()}
-        <h1>{roomName}</h1>
+        <h1>{roomRows ? roomTitle(roomRows, room.id, roomName) : roomName}</h1>
         <PushToggle supabase={supabase} />
         {/* ログアウトの前に、この端末の通知の登録を消す（DB の自分の分・ブラウザの購読・Service Worker） */}
         <form action={async () => { await forgetPushDevice(supabase).catch(() => {}); await props.signOutAction(); }}><button className="link" type="submit">ログアウト</button></form>
@@ -746,13 +767,14 @@ export function Chat(props: {
         <nav className={`rooms${boardWide ? " side" : " drawer"}`} data-testid="rooms" aria-label="お部屋">
           {boardWide && <div className="rooms-title">お部屋</div>}
           <ul>
-            {roomRows.map((r) => {
+            {roomTree(roomRows).map(({ room: r, depth }) => {
               const cur = r.id === room.id;
               const u = cur ? null : unreadLabel(r.unread);
               return (
-                <li key={r.id}>
-                  <button type="button" className={`room-item${cur ? " current" : ""}`} data-testid="room-item" aria-current={cur ? "page" : undefined} onClick={() => openRoom(r.id)}>
-                    <span>{cur ? roomName : r.name}</span>
+                <li key={r.id} className={depth ? "sub" : undefined}>
+                  <button type="button" className={`room-item${cur ? " current" : ""}${depth ? " sub" : ""}`} data-testid="room-item" data-depth={depth} aria-current={cur ? "page" : undefined} onClick={() => openRoom(r.id)}>
+                    {depth ? <span className="room-branch" aria-hidden="true">└</span> : null}
+                    <span className="room-name">{cur ? roomName : r.name}</span>
                     {u && <span className="badge" data-testid="room-unread">{u}</span>}
                   </button>
                 </li>
@@ -762,12 +784,23 @@ export function Chat(props: {
           {roomForm ? (() => {
             const chk = checkRoomName(roomForm.text);
             const isNew = roomForm.mode === "new";
+            // 置き場所の候補: いちばん上の部屋。名前を変えるときは自分自身を除く。小部屋を持つ部屋は、いちばん上から動かせない
+            const places = topRooms(roomRows).filter((r) => isNew || r.id !== room.id);
+            const locked = !isNew && hasSubRooms(roomRows, room.id);
             return (
-              <form className="room-form" data-testid="room-form" onSubmit={(e) => { e.preventDefault(); void (isNew ? createRoom(roomForm.text) : renameRoom(roomForm.text)); }}>
+              <form className="room-form" data-testid="room-form" onSubmit={(e) => { e.preventDefault(); void (isNew ? createRoom(roomForm.text, roomForm.parent || null) : saveRoom(roomForm.text, roomForm.parent)); }}>
                 <label>
                   <span>{isNew ? "新しいお部屋の名前" : "このお部屋の名前"} <small className={chk === "too_long" ? "over" : ""}>{[...cleanRoomName(roomForm.text)].length}/{ROOM_NAME_LEN}</small></span>
                   <input data-testid="room-name" autoFocus value={roomForm.text} placeholder="例: セルフケアアプリ" onChange={(e) => setRoomForm({ ...roomForm, text: e.target.value })} />
                 </label>
+                <label>
+                  <span>置き場所</span>
+                  <select data-testid="room-parent" value={roomForm.parent} disabled={locked} onChange={(e) => setRoomForm({ ...roomForm, parent: e.target.value })}>
+                    <option value="">いちばん上（大きなお部屋）</option>
+                    {places.map((r) => <option key={r.id} value={r.id}>「{r.name}」の中</option>)}
+                  </select>
+                </label>
+                {locked && <p className="room-hint">中に小部屋があるので、いちばん上のままです</p>}
                 {isNew && <p className="room-hint">今のお部屋の人（AI も）が、そのまま入ります</p>}
                 <div className="room-form-btns">
                   <button type="button" onClick={() => setRoomForm(null)}>やめる</button>
@@ -777,8 +810,12 @@ export function Chat(props: {
             );
           })() : (
             <div className="rooms-btns">
-              <button type="button" data-testid="room-new" onClick={() => setRoomForm({ mode: "new", text: "" })}>＋ 新しいお部屋</button>
-              <button type="button" className="quiet" data-testid="room-rename" onClick={() => setRoomForm({ mode: "rename", text: roomName })}>名前を変える</button>
+              <button type="button" data-testid="room-new" onClick={() => {
+                // 置き場所の初め: 小部屋にいるならその親の中、ほかはいちばん上
+                const cur = roomRows.find((r) => r.id === room.id);
+                setRoomForm({ mode: "new", text: "", parent: cur?.parent_id ?? "" });
+              }}>＋ 新しいお部屋</button>
+              <button type="button" className="quiet" data-testid="room-rename" onClick={() => setRoomForm({ mode: "rename", text: roomName, parent: roomRows.find((r) => r.id === room.id)?.parent_id ?? "" })}>名前・置き場所</button>
             </div>
           )}
         </nav>
@@ -923,10 +960,11 @@ export function Chat(props: {
                   {roomRows && p?.kind === "agent" && m.kind === "text" && !m.deleted_at && (() => {
                     const sug = roomSuggestionIn(m.body);
                     if (!sug) return null;
-                    const has = findRoomByName(roomRows, sug);
+                    const has = findRoomByName(roomRows, sug.name);
+                    const label = sug.parent ? `${sug.parent} ＞ ${sug.name}` : sug.name;
                     return has
                       ? <button type="button" className="pin-suggest done" data-testid="room-suggest-open" onClick={(e) => { e.stopPropagation(); openRoom(has.id); }}>📁 「{has.name}」を開く</button>
-                      : <button type="button" className="pin-suggest" data-testid="room-suggest" disabled={roomBusy} onClick={(e) => { e.stopPropagation(); void createRoom(sug); }}>📁 「{sug}」のお部屋を作る</button>;
+                      : <button type="button" className="pin-suggest" data-testid="room-suggest" disabled={roomBusy} onClick={(e) => { e.stopPropagation(); void createRoom(sug.name, null, sug.parent); }}>📁 「{label}」のお部屋を作る</button>;
                   })()}
                   {selected && (
                     <div className="actions" data-testid="msg-actions" onClick={(e) => e.stopPropagation()}>

@@ -1,9 +1,9 @@
 // プロジェクトごとのお部屋（docs/design.md §20）の、端末側の部品の検査。
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { checkRoomName, cleanRoomName, findRoomByName, otherUnread, pickRoom, roomErrorText, roomHref, roomSuggestionIn, unreadLabel, type RoomRow } from "../../lib/rooms.ts";
+import { checkRoomName, cleanRoomName, findRoomByName, hasSubRooms, otherUnread, pickRoom, roomErrorText, roomHref, roomSuggestionIn, roomTitle, roomTree, topRooms, unreadLabel, type RoomRow } from "../../lib/rooms.ts";
 
-const row = (id: string, name: string, unread = 0): RoomRow => ({ id, name, created_at: "2026-12-22T00:00:00Z", last_at: null, unread });
+const row = (id: string, name: string, unread = 0, parent_id: string | null = null): RoomRow => ({ id, name, parent_id, created_at: "2026-12-22T00:00:00Z", last_at: null, unread });
 
 test("名前の整え方は DB と同じ: 改行・連続する空白（全角も）は1つに、前後は落とす", () => {
   assert.equal(cleanRoomName("  セルフケア\nアプリ　"), "セルフケア アプリ");
@@ -18,8 +18,12 @@ test("名前の長さ: 空・空白だけは empty、41文字以上は too_long�
 });
 
 test("AI の提案（📁）: 📁 のある行のかぎかっこの中身。無い・空・長すぎるものは null", () => {
-  assert.equal(roomSuggestionIn("いいですね。\n📁 お部屋を作りますか？「たけぽん注文」"), "たけぽん注文");
-  assert.equal(roomSuggestionIn("「前の話」\n📁 作りますか？「 セルフケア アプリ 」"), "セルフケア アプリ", "📁 より後ろのかっこだけ");
+  assert.deepEqual(roomSuggestionIn("いいですね。\n📁 お部屋を作りますか？「たけぽん注文」"), { name: "たけぽん注文", parent: null });
+  assert.deepEqual(roomSuggestionIn("「前の話」\n📁 作りますか？「 セルフケア アプリ 」"), { name: "セルフケア アプリ", parent: null }, "📁 より後ろのかっこだけ");
+  assert.deepEqual(roomSuggestionIn("📁 お部屋を作りますか？「たけぽんハウス ＞ ネット注文」"), { name: "ネット注文", parent: "たけぽんハウス" }, "親 ＞ 子");
+  assert.deepEqual(roomSuggestionIn("📁「セルフケアアプリ>分身RPG」"), { name: "分身RPG", parent: "セルフケアアプリ" }, "半角 > も");
+  assert.equal(roomSuggestionIn("📁「a＞b＞c」"), null, "3段は作らない");
+  assert.equal(roomSuggestionIn("📁「＞b」"), null, "親が空");
   assert.equal(roomSuggestionIn("📌 黒板に貼りますか？「2番」"), null, "黒板の提案とは別");
   assert.equal(roomSuggestionIn("📁 お部屋を作りましょう"), null);
   assert.equal(roomSuggestionIn(`📁「${"あ".repeat(41)}」`), null);
@@ -51,4 +55,17 @@ test("エラーの言葉", () => {
   assert.match(roomErrorText({ code: "22023" }), /1〜40/);
   assert.match(roomErrorText({ code: "42501" }), /権限/);
   assert.match(roomErrorText(null), /通信/);
+});
+
+test("入れ子の一覧: 大きなお部屋は中のどれかが話された順、小部屋は親のすぐ下。親が見えない小部屋はいちばん上に", () => {
+  // my_rooms は話された順に届く: 分身RPG（セルフケアの中）→ SNS → セルフケア → ネット注文（たけぽんの中）→ たけぽん → 迷子（親が見えない）
+  const rooms = [row("rpg", "分身RPG", 0, "self"), row("sns", "SNS"), row("self", "セルフケアアプリ"), row("net", "ネット注文", 0, "take"), row("take", "たけぽんハウス"), row("lost", "迷子", 0, "gone")];
+  assert.deepEqual(roomTree(rooms).map((l) => `${l.depth}:${l.room.id}`), ["0:self", "1:rpg", "0:sns", "0:take", "1:net", "0:lost"]);
+  assert.deepEqual(topRooms(rooms).map((r) => r.id), ["self", "sns", "take"], "親を選ぶ候補は、本当にいちばん上の部屋だけ");
+  assert.equal(hasSubRooms(rooms, "self"), true);
+  assert.equal(hasSubRooms(rooms, "sns"), false);
+  assert.equal(roomTitle(rooms, "rpg", "x"), "セルフケアアプリ ＞ 分身RPG");
+  assert.equal(roomTitle(rooms, "sns", "x"), "SNS");
+  assert.equal(roomTitle(rooms, "lost", "x"), "迷子");
+  assert.equal(roomTitle(null, "rpg", "そのまま"), "そのまま");
 });

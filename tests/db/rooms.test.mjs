@@ -29,6 +29,9 @@ beforeEach(async () => {
 
 const q = (sub, sql, args = [], role = "authenticated") => asUser(db.setup, { sub, role }, (c) => c.query(sql, args).then((r) => r.rows));
 const create = (sub, name, from = f.roomA) => q(sub, "select public.create_room($1,$2) id", [name, from]).then((r) => r[0].id);
+const createIn = (sub, name, parent, from = f.roomA) => q(sub, "select public.create_room($1,$2,$3) id", [name, from, parent]).then((r) => r[0].id);
+const move = (sub, id, parent) => q(sub, "select public.move_room($1,$2)", [id, parent]);
+const parentOf = (id) => db.setup.query("select parent_id from public.rooms where id=$1", [id]).then((r) => r.rows[0].parent_id);
 const mine = (sub) => q(sub, "select * from public.my_rooms()");
 const send = (sub, body, room = f.roomA) => q(sub, "select id from public.send_message($1,$2,$3,null)", [room, randomUUID(), body]).then((r) => r[0].id);
 const members = (room) => db.setup.query("select participant_id, role, state from public.room_members where room_id=$1 order by participant_id", [room]).then((r) => r.rows);
@@ -147,4 +150,47 @@ test("表を直接は作れない・変えられない（関数を通す）", as
     const ok = (await db.setup.query("select has_function_privilege('authenticated', $1, 'execute') a", [fn])).rows[0].a;
     assert.equal(ok, false, fn);
   }
+});
+
+test("小部屋: 大きなお部屋の中に作れる。一覧に parent_id が付く。AI の会話の先頭は「親 ＞ 子」", async () => {
+  const self = await create(f.authA, "セルフケアアプリ");
+  const rpg = await createIn(f.authA, "分身RPG", self, self);
+  assert.equal(await parentOf(rpg), self);
+  assert.equal((await mine(f.authB)).find((x) => x.id === rpg).parent_id, self, "メンバーもそのまま");
+  await send(f.authA, "はじめよう", rpg);
+  const t = (await db.setup.query("select public.agent_conversation($1, 0, (select last_seq from public.rooms where id=$1)) t", [rpg])).rows[0].t;
+  assert.equal(t.split("\n")[0], "（部屋: セルフケアアプリ ＞ 分身RPG）");
+});
+
+test("小部屋: 2段まで。小部屋の中・自分の入っていない部屋の中には作れない", async () => {
+  const self = await create(f.authA, "セルフケアアプリ");
+  const rpg = await createIn(f.authA, "分身RPG", self);
+  await assert.rejects(createIn(f.authA, "孫", rpg), /parent must be/);
+  await assert.rejects(createIn(f.authA, "よその中", f.roomB), /parent must be/, "部屋Bには入っていない");
+  await assert.rejects(createIn(f.authA, "ないところ", randomUUID()), /parent must be/);
+});
+
+test("置き場所を変える: いちばん上⇔大きなお部屋の中。小部屋のある部屋は中へ移せない。自分自身の中も不可。部外者は不可。知らせが届く", async () => {
+  const take = await create(f.authA, "たけぽんハウス");
+  const net = await create(f.authA, "ネット注文");
+  const before = (await db.setup.query("select coalesce(max(id),0) m from realtime.messages")).rows[0].m;
+  await move(f.authB, net, take);
+  assert.equal(await parentOf(net), take);
+  const ev = (await db.setup.query("select count(*)::int n from realtime.messages where id > $1 and event = 'rooms_changed'", [before])).rows[0].n;
+  assert.equal(ev, 2, "有効な人2人に");
+  await assert.rejects(move(f.authA, take, net), /parent must be|sub rooms/, "小部屋の中へは移せない");
+  const sns = await create(f.authA, "SNS");
+  await assert.rejects(move(f.authA, take, sns), /sub rooms/, "中に小部屋がある部屋は、ほかの中へ移せない");
+  await assert.rejects(move(f.authA, sns, sns), /parent must be/, "自分自身の中");
+  await move(f.authA, net, null);
+  assert.equal(await parentOf(net), null, "いちばん上へ戻せる");
+  for (const k of NOT_MEMBERS) await assert.rejects(move(f[k], net, take), /not a member/, k);
+  await assert.rejects(move(f.authA, f.roomA, f.roomB), /parent must be/, "入っていない部屋の中へは移せない");
+});
+
+test("置き場所の部品は画面から直接呼べない。move_room は呼べる", async () => {
+  const has = (fn) => db.setup.query("select has_function_privilege('authenticated', $1, 'execute') a", [fn]).then((r) => r.rows[0].a);
+  assert.equal(await has("public.room_parent_ok(uuid)"), false);
+  assert.equal(await has("public.move_room(uuid,uuid)"), true);
+  await assert.rejects(q(f.authA, "update public.rooms set parent_id=null where id=$1", [f.roomA]), /permission denied/);
 });
