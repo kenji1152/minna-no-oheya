@@ -474,6 +474,7 @@ export function Chat(props: {
         .on("broadcast", { event: "message_created" }, ({ payload }) => {
           const p = payload as { seq?: unknown; room_id?: unknown };
           if (p.room_id !== room.id) { refreshRoomsSoon(); return; } // ほかの部屋: 一覧の未読を取り直す
+          refreshRoomsSoon(); // 今の部屋でも: 話した部屋を一覧の上へ
           void ctl.notify(Number(p.seq));
         })
         // 取消: 本文のない合図。取消済みの行を取り直す（取消した本文は、取り直した行には含まれない）
