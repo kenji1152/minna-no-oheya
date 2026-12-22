@@ -4,7 +4,7 @@ import { signOut } from "./login/actions";
 import { MSG_COLS } from "@/lib/columns";
 import { Chat, type Person, type Msg, type ReadRow, type AgentRow, type AvatarRow } from "./chat";
 import type { BoardNote } from "@/lib/board";
-import { pickRoom, type RoomRow } from "@/lib/rooms";
+import { byActivity, pickRoom, type RoomRow } from "@/lib/rooms";
 
 export const dynamic = "force-dynamic";
 const INITIAL = 100;
@@ -23,7 +23,7 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ r
   const listed = await supabase.rpc("my_rooms");
   const roomList: RoomRow[] | null = !listed.error && Array.isArray(listed.data) ? (listed.data as RoomRow[]) : null;
   const room = roomList
-    ? pickRoom(roomList, wanted)
+    ? pickRoom(byActivity(roomList), wanted) // 指定が無ければ、いちばん動きのある部屋を開く
     : ((await supabase.from("rooms").select("id, name").limit(1)).data ?? [])[0];
   if (!meId || !room) {
     return (

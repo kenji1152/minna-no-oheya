@@ -1,7 +1,7 @@
 // プロジェクトごとのお部屋（docs/design.md §20）の、端末側の部品の検査。
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { checkRoomName, cleanRoomName, findRoomByName, foldTree, hasSubRooms, otherUnread, pickRoom, roomErrorText, roomHref, roomSuggestionIn, roomTitle, roomTree, topRooms, unreadLabel, type RoomRow } from "../../lib/rooms.ts";
+import { byActivity, checkRoomName, cleanRoomName, findRoomByName, foldTree, hasSubRooms, otherUnread, pickRoom, roomErrorText, roomHref, roomSuggestionIn, roomTitle, roomTree, topRooms, unreadLabel, type RoomRow } from "../../lib/rooms.ts";
 
 const row = (id: string, name: string, unread = 0, parent_id: string | null = null): RoomRow => ({ id, name, parent_id, created_at: "2026-12-22T00:00:00Z", last_at: null, unread });
 
@@ -80,4 +80,23 @@ test("畳んだ大きなお部屋: 小部屋を隠し、未読は親に足す。
   assert.deepEqual(inside.map((l) => [l.room.id, l.hiddenUnread]), [["self", 3], ["rpg", 0], ["sns", 0]]);
   // 小部屋の無い部屋を畳んだことになっていても、何も変わらない
   assert.deepEqual(foldTree(rooms, new Set(["sns"]), "self").map((l) => [l.room.id, l.folded]), [["self", false], ["rpg", false], ["mini", false], ["sns", false]]);
+});
+
+test("動きのある順: 話した部屋が上（新しい順）、まだ話していない部屋はその下に作った順。大きなお部屋は中の小部屋の動きでも上がる", () => {
+  const at = (r: RoomRow, last: string | null, made: string) => ({ ...r, last_at: last, created_at: made });
+  // DB は空の部屋を作った時刻で上に並べてくる（12-22 本番で起きたこと）
+  const rooms = [
+    at(row("line", "LINE公式アカウント"), null, "2026-12-22T07:00:04Z"),
+    at(row("sns", "SNS"), null, "2026-12-22T07:00:03Z"),
+    at(row("self", "セルフケアアプリ"), null, "2026-12-22T07:00:00Z"),
+    at(row("mini", "小さなアプリたち", 0, "self"), null, "2026-12-22T07:00:02Z"),
+    at(row("rpg", "分身RPG", 0, "self"), null, "2026-12-22T07:00:01Z"),
+    at(row("main", "みんなのお部屋"), "2026-12-22T06:50:00Z", "2026-12-20T00:00:00Z"),
+  ];
+  assert.deepEqual(byActivity(rooms).map((r) => r.id), ["main", "self", "rpg", "mini", "sns", "line"]);
+  assert.deepEqual(roomTree(rooms).map((l) => `${l.depth}:${l.room.id}`), ["0:main", "0:self", "1:rpg", "1:mini", "0:sns", "0:line"]);
+  assert.equal(pickRoom(byActivity(rooms), null)?.id, "main", "開いたときは、いちばん動きのある部屋");
+  // 小部屋で話すと、その大きなお部屋ごと一番上へ。小部屋も親の中で上へ
+  const later = rooms.map((r) => (r.id === "mini" ? { ...r, last_at: "2026-12-22T08:00:00Z" } : r));
+  assert.deepEqual(roomTree(later).map((l) => `${l.depth}:${l.room.id}`), ["0:self", "1:mini", "1:rpg", "0:main", "0:sns", "0:line"]);
 });

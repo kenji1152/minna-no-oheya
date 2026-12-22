@@ -1,7 +1,7 @@
 // プロジェクトごとのお部屋（docs/design.md §20）の、端末側の部品。純粋な関数だけ。
 // 作る・名前を変えるの権限と上限（1〜40文字・同じ名前なし・1人30部屋）は DB が守る。ここは表示と入力の手助けだけ。
 
-/** my_rooms の1行（最後の投稿が新しい順で届く） */
+/** my_rooms の1行（届く順はそのまま使わず、byActivity で並べ直す） */
 export type RoomRow = { id: string; name: string; parent_id?: string | null; created_at: string; last_at: string | null; unread: number };
 
 /** 一覧に並べる1行: depth 0 が大きなお部屋、1 がその中の小部屋。 */
@@ -11,7 +11,8 @@ export type RoomLine = { room: RoomRow; depth: 0 | 1 };
  * 入れ子の一覧に並べ替える。大きなお部屋は「自分か中の小部屋のどれかが最後に話された」順、
  * 小部屋は親のすぐ下に、話された順（届いた順）。親が一覧に無い小部屋は、いちばん上として出す。
  */
-export function roomTree(rooms: RoomRow[]): RoomLine[] {
+export function roomTree(list: RoomRow[]): RoomLine[] {
+  const rooms = byActivity(list);
   const ids = new Set(rooms.map((r) => r.id));
   const top = (r: RoomRow) => (r.parent_id && ids.has(r.parent_id) ? r.parent_id : r.id);
   const order: string[] = [];
@@ -23,6 +24,22 @@ export function roomTree(rooms: RoomRow[]): RoomLine[] {
     for (const r of rooms) if (r.id !== t && top(r) === t) out.push({ room: r, depth: 1 });
   }
   return out;
+}
+
+/**
+ * 動きのある順（実輝さん 12-22「今一番アクティブなお部屋を上部に」）: 最後の投稿が新しい部屋ほど上。
+ * まだ誰も話していない部屋は、話した部屋の下に、作った順。同じなら届いた順のまま。
+ * （DB の my_rooms は話していない部屋を「作った時刻」で並べるので、作ったばかりの空の部屋が上に来てしまう）
+ */
+export function byActivity<T extends Pick<RoomRow, "last_at" | "created_at">>(rooms: T[]): T[] {
+  const t = (s: string | null | undefined) => (s ? Date.parse(s) : NaN);
+  return rooms.map((r, i) => ({ r, i })).sort((a, b) => {
+    const x = t(a.r.last_at), y = t(b.r.last_at);
+    if (!isNaN(x) && !isNaN(y)) return y - x || a.i - b.i;
+    if (!isNaN(x)) return -1;
+    if (!isNaN(y)) return 1;
+    return (t(a.r.created_at) || 0) - (t(b.r.created_at) || 0) || a.i - b.i;
+  }).map((o) => o.r);
 }
 
 export type FoldLine = RoomLine & { kids: number; folded: boolean; hiddenUnread: number };

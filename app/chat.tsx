@@ -474,6 +474,7 @@ export function Chat(props: {
         .on("broadcast", { event: "message_created" }, ({ payload }) => {
           const p = payload as { seq?: unknown; room_id?: unknown };
           if (p.room_id !== room.id) { refreshRoomsSoon(); return; } // ほかの部屋: 一覧の未読を取り直す
+          refreshRoomsSoon(); // 今の部屋でも: 話した部屋を一覧の上へ
           void ctl.notify(Number(p.seq));
         })
         // 取消: 本文のない合図。取消済みの行を取り直す（取消した本文は、取り直した行には含まれない）
@@ -1074,7 +1075,9 @@ export function Chat(props: {
           onChange={(e) => {
             setText(e.target.value);
             e.target.style.height = "auto";
-            e.target.style.height = `${Math.min(e.target.scrollHeight, 132)}px`;
+            // 高さは文字の高さ＋ふちの太さ（クレヨンのふちは上下10pxずつ。ふちを足さないと打った瞬間に潰れる）
+            const edge = e.target.offsetHeight - e.target.clientHeight;
+            e.target.style.height = `${Math.min(e.target.scrollHeight, 132) + edge}px`;
           }}
           onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); submit(); } }}
         />
