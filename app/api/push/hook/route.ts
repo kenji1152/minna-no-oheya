@@ -6,7 +6,7 @@
 import { createClient as createServiceClient } from "@supabase/supabase-js";
 import { NextResponse, type NextRequest } from "next/server";
 import { dispatchOnce, supabaseQueue, targetsFromEnv } from "@/lib/agent-dispatch";
-import { hookSecretOk, runPushHook, supabasePushQueue, vapidFromEnv } from "@/lib/push";
+import { hookSecretOk, runPushHook, supabasePushQueue, supabaseRoomNames, vapidFromEnv } from "@/lib/push";
 
 export const dynamic = "force-dynamic";
 
@@ -21,7 +21,7 @@ export async function POST(request: NextRequest) {
 
   const out: Record<string, unknown> = { ok: true };
   try {
-    const p = await runPushHook({ ...supabasePushQueue(admin), fetch, vapid: vapidFromEnv(process.env) });
+    const p = await runPushHook({ ...supabasePushQueue(admin), roomNames: supabaseRoomNames(admin), fetch, vapid: vapidFromEnv(process.env) });
     out.push = p;
   } catch {
     out.ok = false;

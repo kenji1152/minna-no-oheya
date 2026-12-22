@@ -1,13 +1,13 @@
 :root {
-  --bg: #f7f3ee; --ink: #2b2723; --muted: #8a8279; --line: #e4ddd3;
-  --me: #bfe6a8; --other: #ffffff; --accent: #3f7f5f; --danger: #b3402f;
+  --bg: #fcf4e8; --ink: #2b2723; --muted: #857c72; --line: #efe2d2;
+  --me: #c9edb4; --other: #ffffff; --accent: #3f7f5f; --danger: #b3402f;
   --vh: 100dvh;
   /* 既読の色（作業票 #17）。背景 --bg に対して 4.5:1 以上（tests/unit/read-colors.test.ts で確かめる） */
   --read-human: #2b2723; --read-claude: #6a3d9a; --read-lava: #2f6b3a; --read-both: #b3261e;
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink);
-  font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Noto Sans JP", sans-serif;
+  font-family: "Hiragino Maru Gothic ProN", "Hiragino Maru Gothic Pro", -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Noto Sans JP", sans-serif;
   -webkit-text-size-adjust: 100%; overscroll-behavior: none; }
 button { font: inherit; }
 
@@ -40,6 +40,13 @@ button.member:focus-visible { outline: 2px solid var(--accent); outline-offset: 
 .avatar-menu button { border: 1px solid var(--line); background: #fff; color: var(--ink); border-radius: 8px; padding: 6px 10px; font-size: 13px; }
 .avatar-menu button:disabled { opacity: .5; }
 .log { flex: 1; overflow-y: auto; padding: 12px 10px; -webkit-overflow-scrolling: touch; }
+/* キャラクター（ちゃんと見える濃さ）と、実輝さんの線画をうっすらランダムに（12-22） */
+.log { background-image: url(/deco/scene.webp), url(/deco/bubble.webp), url(/deco/doodles.png);
+  background-repeat: no-repeat, no-repeat, repeat;
+  background-position: center bottom 8px, right 12px top 12px, 0 0;
+  /* お風呂の場面は1枚の絵のまま。幅に収まるように（はみ出して切れない） */
+  background-size: min(300px, calc(100% - 16px)) auto, 80px auto, 400px auto; }
+@media (min-width: 900px) { .log { background-position: right 16px bottom 10px, right 16px top 14px, 0 0; background-size: 400px auto, 110px auto, 460px auto; } }
 .day { text-align: center; color: var(--muted); font-size: 12px; margin: 12px 0 8px; }
 .row { display: flex; gap: 8px; margin: 6px 0; align-items: flex-end; }
 .row.me { flex-direction: row-reverse; }
@@ -48,7 +55,7 @@ button.member:focus-visible { outline: 2px solid var(--accent); outline-offset: 
 .bubble-wrap { max-width: 74%; display: grid; gap: 2px; }
 .row.me .bubble-wrap { justify-items: end; }
 .who { font-size: 11px; color: var(--muted); padding: 0 4px; }
-.bubble { padding: 9px 12px; border-radius: 16px; background: var(--other); white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; font-size: 16px; border: 1px solid var(--line); }
+.bubble { padding: 9px 13px; border-radius: 20px; box-shadow: 0 1px 3px rgba(150, 110, 70, .10); background: var(--other); white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; font-size: 16px; border: 1px solid var(--line); }
 .row.me .bubble { background: var(--me); border-color: transparent; }
 .meta { font-size: 10px; color: var(--muted); align-self: flex-end; white-space: nowrap; padding-bottom: 2px; flex: none; }
 .row.me .meta { text-align: right; }
@@ -129,10 +136,96 @@ button.member:focus-visible { outline: 2px solid var(--accent); outline-offset: 
 .board-editor-btns .btn:disabled { opacity: .5; }
 .pin-suggest { display: block; width: fit-content; margin-top: 4px; border: 1px solid #2f4a3a; background: #fff; color: #2f4a3a; border-radius: 12px; padding: 4px 10px; font-size: 12px; }
 .pin-suggest.done { border-style: dashed; opacity: .7; }
-/* 広い画面（Mac など）: 黒板は左にずっと出す。lib/board.ts の BOARD_WIDE_QUERY と同じ幅 */
+/* プロジェクトごとのお部屋（§20）。狭い画面: 見出しの ☰ で開く一覧。広い画面: 左端にずっと出す */
+.rooms-toggle { position: relative; flex: none; background: none; border: 0; font-size: 20px; line-height: 1; padding: 4px 6px; color: var(--ink); }
+.rooms-toggle .badge { position: absolute; top: -4px; right: -6px; }
+.badge { display: inline-block; min-width: 18px; padding: 1px 5px; border-radius: 9px; background: var(--danger); color: #fff; font-size: 11px; font-weight: 600; text-align: center; line-height: 16px; }
+.rooms { background: #fff; font-size: 14px; }
+.rooms-title { font-weight: 600; font-size: 15px; padding: 4px 10px 8px; }
+/* 狭い画面: 左からすべり出る一覧（画面の一部だけ。後ろはうすく暗く） */
+.rooms.drawer { position: fixed; top: 0; bottom: 0; left: 0; z-index: 60; width: min(82vw, 320px); padding: calc(env(safe-area-inset-top) + 8px) 10px calc(env(safe-area-inset-bottom) + 12px); overflow-y: auto; background: #faf8f4; border-right: 1px solid var(--line); box-shadow: 4px 0 18px rgba(0,0,0,.14); transform: translateX(-104%); visibility: hidden; transition: transform .25s ease, visibility 0s linear .25s; }
+.rooms.drawer.open { transform: none; visibility: visible; transition: transform .25s ease; }
+.rooms-backdrop { position: fixed; inset: 0; z-index: 59; background: rgba(30,30,30,.32); opacity: 0; pointer-events: none; transition: opacity .25s ease; }
+.rooms-backdrop.open { opacity: 1; pointer-events: auto; }
+.rooms-head { display: flex; align-items: center; justify-content: space-between; }
+.rooms-head .rooms-title { padding-bottom: 4px; }
+.rooms-close { border: 0; background: none; font-size: 18px; color: var(--muted); width: 36px; height: 36px; border-radius: 8px; }
+.rooms-close:hover { background: var(--bg); color: var(--ink); }
+@media (prefers-reduced-motion: reduce) { .rooms.drawer, .rooms.drawer.open, .rooms-backdrop { transition: none; } }
+.rooms ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
+.room-item { width: 100%; display: flex; align-items: center; gap: 8px; text-align: left; background: none; border: 0; border-radius: 8px; padding: 9px 10px; font: inherit; color: var(--ink); cursor: pointer; }
+.room-item .room-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.room-item:hover { background: var(--bg); }
+.room-item.current { background: #e3efe7; font-weight: 600; }
+.room-item.sub { padding-left: 30px; font-size: 13px; }
+.rooms li:not(.has-kids):not(.sub) .room-item { padding-left: 26px; }
+.room-branch { flex: none; color: var(--muted); font-size: 11px; }
+.rooms li.has-kids { display: flex; align-items: center; }
+.rooms li.has-kids .room-item { flex: 1; min-width: 0; padding-left: 2px; }
+.room-fold { flex: none; width: 24px; height: 28px; border: 0; background: none; color: var(--muted); font-size: 15px; cursor: pointer; border-radius: 6px; padding: 0; }
+.room-fold:hover { background: var(--bg); color: var(--ink); }
+.room-form input, .room-form select { width: 100%; min-width: 0; box-sizing: border-box; }
+.room-form label, .room-form { min-width: 0; }
+.room-form select { font-size: 16px; padding: 7px 8px; border-radius: 10px; border: 1px solid var(--line); background: #fff; color: var(--ink); }
+.rooms-btns { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+.rooms-btns button { border: 1px solid var(--accent); background: #fff; color: var(--accent); border-radius: 8px; padding: 6px 10px; font-size: 13px; }
+.rooms-btns button.quiet { border-color: var(--line); color: var(--muted); }
+.room-form { display: grid; gap: 6px; margin-top: 8px; }
+.room-form label { display: grid; gap: 4px; font-size: 13px; color: var(--muted); }
+.room-form small { margin-left: 6px; }
+.room-form small.over { color: var(--danger); }
+.room-form input { font-size: 16px; padding: 8px 10px; border-radius: 10px; border: 1px solid var(--line); color: var(--ink); }
+.room-hint { margin: 0; font-size: 12px; color: var(--muted); }
+.room-form-btns { display: flex; gap: 8px; justify-content: flex-end; }
+.room-form-btns button:not(.btn) { border: 1px solid var(--line); background: #fff; color: var(--ink); border-radius: 10px; padding: 8px 12px; font-size: 14px; }
+.room-form-btns .btn { padding: 8px 16px; font-size: 14px; }
+.room-form-btns .btn:disabled { opacity: .5; }
+.pin-suggest:disabled { opacity: .5; }
+
+.room-body, .room-main { display: contents; }
+
+/* 広い画面（Mac など）: 左端にお部屋の一覧、その右に黒板をずっと出す。lib/board.ts の BOARD_WIDE_QUERY と同じ幅 */
 @media (min-width: 900px) {
-  .chat.with-board { padding-left: 300px; }
-  .board.side { position: fixed; top: 0; bottom: 0; left: 0; width: 300px; border-bottom: 0; border-right: 1px solid var(--line); display: flex; flex-direction: column; padding-top: env(safe-area-inset-top); }
+  .chat.with-rooms { padding-left: 200px; }
+  /* お部屋の中: 上に見出しと参加者、その下を黒板（左 300px）と会話（右）に分ける */
+  .chat.with-board .room-body { display: flex; flex: 1; min-height: 0; }
+  .chat.with-board .room-main { display: flex; flex-direction: column; flex: 1; min-width: 0; position: relative; }
+  .rooms.side { position: fixed; top: 0; bottom: 0; left: 0; width: 200px; border-right: 1px solid var(--line); padding: calc(env(safe-area-inset-top) + 10px) 8px 10px; overflow-y: auto; background: #faf8f4; }
+  .board.side { flex: none; width: 300px; min-height: 0; border-bottom: 0; border-right: 1px solid var(--line); display: flex; flex-direction: column; }
   .board.side .board-bar { cursor: default; padding: 14px 14px 10px; font-size: 15px; }
   .board.side .board-body { flex: 1; max-height: none; }
 }
+
+/* ===== クレヨン調（実輝さん 12-22「こんな感じのクレヨン調になるといいな、全体が。」） =====
+   画用紙の白に、クレヨンでふちどった吹き出し・ボタン・黒板。部品の絵は public/crayon/（SVG から作った PNG / WebP） */
+.chat, .login { background: #fffdf6 url(/crayon/paper.webp) repeat; }
+.chat-head, .composer, .members, .rooms { background: transparent; }
+.chat-head, .members { border-bottom: 0; background: url(/crayon/rule.webp) left bottom / 100% 8px no-repeat; padding-bottom: 12px; }
+.composer { border-top: 0; background: url(/crayon/rule.webp) left top / 100% 8px no-repeat; padding-top: 12px; }
+.chat-head h1 { font-size: 19px; letter-spacing: .02em; }
+.avatar { box-shadow: 0 0 0 2px #fffdf6, 0 0 0 4px rgba(59, 51, 45, .55); }
+
+/* 吹き出し: クレヨンのふち（角の丸さは絵のまま） */
+.bubble { background: transparent; box-shadow: none; border: 11px solid transparent;
+  border-image: url(/crayon/bubble.webp) 23 fill / 20px stretch; padding: 1px 4px; }
+.row.me .bubble { background: transparent; border-color: transparent; border-image-source: url(/crayon/bubble-me.webp); }
+.bubble.retracted, .row.me .bubble.retracted { border-image: none; border: 2px dashed #b9ab9b; border-radius: 18px; padding: 7px 12px; }
+
+/* 入力欄と送信ボタン */
+.composer textarea { background: transparent; border: 10px solid transparent; border-image: url(/crayon/field.webp) 22 fill / 20px stretch; padding: 1px 4px; border-radius: 0; }
+.login button, .btn { background: transparent; border: 8px solid transparent; border-image: url(/crayon/btn.webp) 20 fill / 18px stretch; color: #fff; font-weight: 700; text-shadow: 0 1px 0 rgba(30, 35, 90, .35); }
+.composer .btn { padding: 4px 10px; border-radius: 0; }
+.login input { border: 10px solid transparent; border-image: url(/crayon/field.webp) 22 fill / 20px stretch; background: transparent; padding: 4px 6px; border-radius: 0; }
+
+/* 「黒板に貼る」などの小さいボタン */
+.pin-suggest { background: transparent; border: 7px solid transparent; border-image: url(/crayon/chip.webp) 20 fill / 16px stretch; padding: 0 6px; color: #2f5a43; border-radius: 0; }
+.pin-suggest.done { border-image: none; border: 2px dashed #8fae98; border-radius: 12px; padding: 3px 9px; }
+
+/* 黒板: 深い緑をクレヨンでぐりぐり。メモは黄色い付せん */
+.board { background: #2f5a43 url(/crayon/board.webp) repeat; }
+.board-note { background: transparent; border: 9px solid transparent; border-image: url(/crayon/note.webp) 15 fill / 14px stretch; color: #3b332d; border-radius: 0; padding: 2px 4px; }
+.board-note small { color: #6c5a3a; opacity: 1; }
+
+/* 未読の区切りもクレヨンの線 */
+.unread-divider::before, .unread-divider::after { height: 6px; background: url(/crayon/rule.webp) center / 100% 6px no-repeat; opacity: .8; }
+

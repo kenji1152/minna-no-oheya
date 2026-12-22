@@ -116,8 +116,9 @@ test("AI に届ける会話: 黒板が無ければ今までと同じ。あれば
   await setDone(f.authA, b, true);
   const withBoard = await conv();
   const lines = withBoard.split("\n");
-  assert.match(lines[0], /^（黒板: /);
-  assert.match(lines[1], /^・最初の画面は2番（テストA・\d{1,2}\/\d{1,2}）$/);
+  assert.equal(lines[0], "（部屋: 部屋A）", "先頭は部屋の名前（§20）");
+  assert.match(lines[1], /^（黒板: /);
+  assert.match(lines[2], /^・最初の画面は2番（テストA・\d{1,2}\/\d{1,2}）$/);
   assert.ok(!withBoard.includes("済んだこと"), "済んだものは付けない");
   assert.ok(withBoard.endsWith("テストA: こんにちは"), "会話は今までどおり後ろに");
   // 長い黒板と長い会話でも 2000 文字を超えない
@@ -126,7 +127,7 @@ test("AI に届ける会話: 黒板が無ければ今までと同じ。あれば
   for (let i = 0; i < 12; i++) await send(f.authB, "長".repeat(400));
   const big = await conv();
   assert.ok([...big].length <= 2000, `長さ ${[...big].length}`);
-  assert.ok(big.split("\n")[0].startsWith("（黒板: "));
+  assert.ok(big.split("\n")[1].startsWith("（黒板: "));
   assert.ok((big.match(/^・/gm) ?? []).length >= 3, "黒板の札がいくつか入る");
   assert.match(big, /省略/, "入りきらない分は省略と書く");
 });

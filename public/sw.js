@@ -38,6 +38,8 @@ self.addEventListener("notificationclick", (event) => {
     for (const w of wins) {
       if (new URL(w.url).origin === self.location.origin && "focus" in w) {
         await w.focus();
+        // 開いている画面に、知らせの部屋を開くよう頼む（違う部屋なら画面が切り替える。app/chat.tsx）
+        try { w.postMessage({ type: "open", url: path }); } catch (e) { /* 開いている部屋のまま */ }
         return;
       }
     }

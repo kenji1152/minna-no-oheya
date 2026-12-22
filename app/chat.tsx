@@ -12,6 +12,7 @@ import { firstUnreadSeq, mergeReads, readMark, readTarget, type AgentKeyOf } fro
 import { forgetPushDevice } from "@/lib/push-client";
 import { AVATAR_BUCKET, AVATAR_ERROR_TEXT, changeAvatar, checkAvatarSource, clearAvatarOf, encodeAvatar, type AvatarStore } from "@/lib/avatar";
 import { BOARD_WIDE_QUERY, BOARD_LEN, boardErrorText, checkNote, cleanNote, draftFrom, shortDay, splitBoard, suggestionIn, type BoardNote } from "@/lib/board";
+import { checkRoomName, cleanRoomName, findRoomByName, foldTree, hasSubRooms, otherUnread, ROOM_NAME_LEN, roomErrorText, roomHref, roomSuggestionIn, roomTitle, topRooms, unreadLabel, type RoomRow } from "@/lib/rooms";
 import { PushToggle } from "./push-toggle";
 
 export type Person = { id: string; kind: "human" | "agent"; display_name: string; avatar_key: string; status: string; former?: boolean };
@@ -85,6 +86,8 @@ export function Chat(props: {
   initialAvatars?: AvatarRow[] | null;
   /** null: 古い DB で黒板が使えない（出さない）。docs/design.md §19 */
   initialBoard?: BoardNote[] | null;
+  /** null: 古い DB で部屋の一覧が使えない（出さない）。docs/design.md §20 */
+  initialRooms?: RoomRow[] | null;
   signOutAction: () => Promise<void>;
 }) {
   const { room, meId, people } = props;
@@ -128,6 +131,30 @@ export function Chat(props: {
   const [boardSel, setBoardSel] = useState<string | null>(null);       // 操作を開いている札
   const [boardDraft, setBoardDraft] = useState<{ text: string; source: string | null } | null>(null); // 貼る前の下書き
   const [boardBusy, setBoardBusy] = useState(false);
+  // プロジェクトごとのお部屋（§20）。null: 古い DB で使えない（一覧を出さない）。作る・名前を変えるの権限と上限は DB が守る
+  const [roomRows, setRoomRows] = useState<RoomRow[] | null>(props.initialRooms ?? null);
+  // 畳んだ大きなお部屋（この端末に覚える）
+  const [folded, setFolded] = useState<Set<string>>(() => new Set());
+  useEffect(() => {
+    try { const v = JSON.parse(localStorage.getItem("oheya.folded") ?? "[]"); if (Array.isArray(v)) setFolded(new Set(v.filter((x) => typeof x === "string"))); } catch {}
+  }, []);
+  const toggleFold = (id: string) => setFolded((prev) => {
+    const next = new Set(prev);
+    if (next.has(id)) next.delete(id); else next.add(id);
+    try { localStorage.setItem("oheya.folded", JSON.stringify([...next])); } catch {}
+    return next;
+  });
+  const [roomName, setRoomName] = useState(room.name);
+  const [roomsOpen, setRoomsOpen] = useState(false); // 狭い画面: 部屋の一覧を開いているか
+  useEffect(() => {
+    if (!roomsOpen) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") { setRoomsOpen(false); setRoomForm(null); } };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [roomsOpen]);
+  // parent: 置き場所（大きなお部屋の id。"" はいちばん上）
+  const [roomForm, setRoomForm] = useState<{ mode: "new" | "rename"; text: string; parent: string } | null>(null);
+  const [roomBusy, setRoomBusy] = useState(false);
   const [extra, setExtra] = useState<Record<string, Msg>>({}); // 引用元のうち、いま読み込んでいる範囲の外にあるもの
   const myRead0 = props.initialReads.find((r) => r.participant_id === meId)?.last_read_seq ?? 0;
   const [readBase, setReadBase] = useState(myRead0); // 「ここから未読」の基準（画面を開いた時／裏から戻った時の自分の既読位置）
@@ -171,6 +198,21 @@ export function Chat(props: {
     const r = await supabase.rpc("room_board", { p_room_id: room.id });
     if (!r.error && Array.isArray(r.data)) setBoardRows(r.data as BoardNote[]);
   }, [supabase, room.id]);
+  const fetchRooms = useCallback(async () => {
+    const r = await supabase.rpc("my_rooms");
+    if (r.error || !Array.isArray(r.data)) return;
+    const rows = r.data as RoomRow[];
+    setRoomRows(rows);
+    const cur = rows.find((x) => x.id === room.id);
+    if (cur) setRoomName(cur.name);
+  }, [supabase, room.id]);
+  // ほかの部屋に投稿が続いても、一覧の取り直しは少しまとめてから（未読の数）
+  const roomsTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const refreshRoomsSoon = useCallback(() => {
+    if (roomsTimer.current) return;
+    roomsTimer.current = setTimeout(() => { roomsTimer.current = null; void fetchRooms(); }, 800);
+  }, [fetchRooms]);
+  useEffect(() => () => { if (roomsTimer.current) clearTimeout(roomsTimer.current); }, []);
 
   const fetchReads = useCallback(async () => {
     const { data, error } = await supabase.from("room_read_state").select("participant_id, last_read_seq").eq("room_id", room.id);
@@ -300,6 +342,53 @@ export function Chat(props: {
     if (ok) { setBoardDraft(null); setBoardOpen(true); }
   };
 
+  // ---- 部屋（§20）。開くのは画面ごと読み直す（その部屋の投稿・黒板・既読を最初から取る）
+  const openRoom = (id: string) => { if (id !== room.id) location.assign(roomHref(id)); else setRoomsOpen(false); };
+  // parentName: 提案の「親 ＞ 子」のように、親を名前で指すとき。その名前の部屋が無ければ、先に親をいちばん上に作る。
+  const createRoom = async (name: string, parent: string | null, parentName?: string | null) => {
+    if (checkRoomName(name) !== "ok" || roomBusy) return;
+    setRoomBusy(true);
+    try {
+      let p = parent;
+      if (parentName) {
+        const had = roomRows ? findRoomByName(roomRows, parentName) : undefined;
+        if (had) p = had.parent_id ?? had.id; // 小部屋を指していたら、その親の中に
+        else {
+          const made = await supabase.rpc("create_room", { p_name: cleanRoomName(parentName), p_from_room: room.id });
+          if (made.error) { flashNotice(roomErrorText(made.error)); return; }
+          p = String(made.data);
+        }
+      }
+      const { data, error } = await supabase.rpc("create_room", { p_name: cleanRoomName(name), p_from_room: room.id, p_parent: p || null });
+      if (error) {
+        const same = error.code === "23505" && roomRows ? findRoomByName(roomRows, name) : undefined;
+        if (same) { flashNotice("同じ名前のお部屋があるので、そちらを開きます"); openRoom(same.id); return; }
+        flashNotice(roomErrorText(error)); if (error.code === "42501") void verifyAccess(); return;
+      }
+      setRoomForm(null);
+      location.assign(roomHref(String(data)));
+    } catch { flashNotice(roomErrorText(null)); } finally { setRoomBusy(false); }
+  };
+  // 名前と置き場所を変える（変わったほうだけ）
+  const saveRoom = async (name: string, parent: string) => {
+    if (checkRoomName(name) !== "ok" || roomBusy) return;
+    const cur = roomRows?.find((r) => r.id === room.id);
+    setRoomBusy(true);
+    try {
+      if (cleanRoomName(name) !== roomName) {
+        const { error } = await supabase.rpc("rename_room", { p_room_id: room.id, p_name: cleanRoomName(name) });
+        if (error) { flashNotice(roomErrorText(error).replace("作れませんでした", "名前を変えられませんでした")); if (error.code === "42501") void verifyAccess(); return; }
+        setRoomName(cleanRoomName(name));
+      }
+      if (cur && parent !== (cur.parent_id ?? "")) {
+        const { error } = await supabase.rpc("move_room", { p_room_id: room.id, p_parent: parent || null });
+        if (error) { flashNotice(roomErrorText(error).replace("作れませんでした", "置き場所を変えられませんでした")); if (error.code === "42501") void verifyAccess(); return; }
+      }
+      setRoomForm(null); flashNotice("お部屋を変えました");
+      await fetchRooms();
+    } catch { flashNotice("お部屋を変えられませんでした。通信を確かめてもう一度お試しください"); } finally { setRoomBusy(false); }
+  };
+
   // 取り消した画像の実ファイルを消す（送信者本人の権限）。消えたことをDBが確かめてから宿題を外す。失敗しても次回の起動で再試行する。
   const purgeRef = useRef(false);
   const purgeImages = useCallback(async () => {
@@ -384,7 +473,7 @@ export function Chat(props: {
         .channel(`member:${meId}`, { config: { private: true } })
         .on("broadcast", { event: "message_created" }, ({ payload }) => {
           const p = payload as { seq?: unknown; room_id?: unknown };
-          if (p.room_id !== room.id) return;
+          if (p.room_id !== room.id) { refreshRoomsSoon(); return; } // ほかの部屋: 一覧の未読を取り直す
           void ctl.notify(Number(p.seq));
         })
         // 取消: 本文のない合図。取消済みの行を取り直す（取消した本文は、取り直した行には含まれない）
@@ -412,8 +501,10 @@ export function Chat(props: {
           if ((payload as { room_id?: unknown }).room_id !== room.id) return;
           void fetchBoard();
         })
+        // 部屋: 作られた・名前が変わった（本文なし）。一覧を取り直す
+        .on("broadcast", { event: "rooms_changed" }, () => { refreshRoomsSoon(); })
         .subscribe((status) => {
-          if (status === "SUBSCRIBED") { void verifyAccess(); void ctl.sync(); void fetchReads(); void refreshExtra(); setReadTick((t) => t + 1); setImgTick((t) => t + 1); } // 初回接続・再接続のたびに確認して取り直す
+          if (status === "SUBSCRIBED") { refreshRoomsSoon(); void verifyAccess(); void ctl.sync(); void fetchReads(); void refreshExtra(); setReadTick((t) => t + 1); setImgTick((t) => t + 1); } // 初回接続・再接続のたびに確認して取り直す
           if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") { ctl.setSyncError(true); void verifyAccess(); }
         });
     })();
@@ -422,7 +513,7 @@ export function Chat(props: {
       setVisible(v);
       // 裏から戻ったときは、その時点の自分の既読位置を「未読の基準」にする（離れている間に届いた分に区切りが出る）
       if (!v) setReadBase(sentReadRef.current);
-      if (v) { void verifyAccess(); void ctl.sync(); void fetchReads(); void refreshExtra(); setReadTick((t) => t + 1); setImgTick((t) => t + 1); }
+      if (v) { refreshRoomsSoon(); void verifyAccess(); void ctl.sync(); void fetchReads(); void refreshExtra(); setReadTick((t) => t + 1); setImgTick((t) => t + 1); }
     };
     const timer = setInterval(() => { if (document.visibilityState === "visible") void verifyAccess(); }, ACCESS_CHECK_MS);
     // 上限で待っている依頼は、時間がたてば届けられる。画面が見えている間だけ、ときどき起こす（作業票 #17。閉じている間は PR B）
@@ -443,7 +534,22 @@ export function Chat(props: {
       window.removeEventListener("pageshow", online);
       if (channel) void supabase.removeChannel(channel);
     };
-  }, [supabase, room.id, meId, ctl, verifyAccess, lock, fetchReads, fetchAvatars, fetchBoard, refreshExtra, kickDispatch]);
+  }, [supabase, room.id, meId, ctl, verifyAccess, lock, fetchReads, fetchAvatars, fetchBoard, refreshExtra, kickDispatch, refreshRoomsSoon]);
+
+  // 通知を押したとき、もう開いている画面は Service Worker から「この部屋を開いて」と頼まれる（public/sw.js）
+  useEffect(() => {
+    const sw = typeof navigator !== "undefined" ? navigator.serviceWorker : undefined;
+    if (!sw) return;
+    const on = (e: MessageEvent) => {
+      const d = e.data as { type?: unknown; url?: unknown } | null;
+      if (!d || d.type !== "open" || typeof d.url !== "string" || !d.url.startsWith("/") || d.url.startsWith("//")) return;
+      const want = new URL(d.url, location.origin);
+      if (want.searchParams.get("room") === room.id) return;
+      location.assign(want.pathname + want.search);
+    };
+    sw.addEventListener("message", on);
+    return () => sw.removeEventListener("message", on);
+  }, [room.id]);
 
   // キーボードで送信欄が隠れないよう、見えている高さに合わせる（iOSはvisualViewportだけが縮む）。
   useEffect(() => {
@@ -658,13 +764,91 @@ export function Chat(props: {
   const items = shown.map((m) => ({ key: m.id, m }));
 
   return (
-    <div className={`chat${boardRows && boardWide ? " with-board" : ""}`}>
+    <div className={`chat${boardRows && boardWide ? " with-board" : ""}${roomRows && boardWide ? " with-rooms" : ""}`}>
       <header className="chat-head">
-        <h1>{room.name}</h1>
+        {roomRows && !boardWide && (() => {
+          const badge = unreadLabel(otherUnread(roomRows, room.id));
+          return (
+            <button type="button" className="rooms-toggle" data-testid="rooms-toggle" aria-expanded={roomsOpen} aria-label={`お部屋の一覧${badge ? `（ほかのお部屋に未読 ${badge}）` : ""}`}
+              onClick={() => { setRoomsOpen((v) => !v); setRoomForm(null); }}>
+              ☰{badge && <span className="badge" data-testid="rooms-unread">{badge}</span>}
+            </button>
+          );
+        })()}
+        <h1>{roomRows ? roomTitle(roomRows, room.id, roomName) : roomName}</h1>
         <PushToggle supabase={supabase} />
         {/* ログアウトの前に、この端末の通知の登録を消す（DB の自分の分・ブラウザの購読・Service Worker） */}
         <form action={async () => { await forgetPushDevice(supabase).catch(() => {}); await props.signOutAction(); }}><button className="link" type="submit">ログアウト</button></form>
       </header>
+      {/* 狭い画面: 左からすべり出る一覧（実輝さん 12-22「Slide Over みたいな」）。後ろを押すか ✕ / Esc で閉じる */}
+      {roomRows && !boardWide && (
+        <div className={`rooms-backdrop${roomsOpen ? " open" : ""}`} data-testid="rooms-backdrop" aria-hidden="true" onClick={() => { setRoomsOpen(false); setRoomForm(null); }} />
+      )}
+      {roomRows && (
+        <nav className={`rooms${boardWide ? " side" : ` drawer${roomsOpen ? " open" : ""}`}`} data-testid="rooms" aria-label="お部屋" inert={!boardWide && !roomsOpen}>
+          {boardWide ? <div className="rooms-title">お部屋</div> : (
+            <div className="rooms-head">
+              <span className="rooms-title">お部屋</span>
+              <button type="button" className="rooms-close" data-testid="rooms-close" aria-label="お部屋の一覧を閉じる" onClick={() => { setRoomsOpen(false); setRoomForm(null); }}>✕</button>
+            </div>
+          )}
+          <ul>
+            {foldTree(roomRows, folded, room.id).map(({ room: r, depth, kids, folded: shut, hiddenUnread }) => {
+              const cur = r.id === room.id;
+              const u = unreadLabel((cur ? 0 : r.unread) + hiddenUnread);
+              return (
+                <li key={r.id} className={`${depth ? "sub" : ""}${kids ? " has-kids" : ""}`.trim() || undefined}>
+                  {kids > 0 && (
+                    <button type="button" className="room-fold" data-testid="room-fold" aria-expanded={!shut} aria-label={`「${r.name}」の小部屋を${shut ? "開く" : "しまう"}`} onClick={() => toggleFold(r.id)}>{shut ? "▸" : "▾"}</button>
+                  )}
+                  <button type="button" className={`room-item${cur ? " current" : ""}${depth ? " sub" : ""}`} data-testid="room-item" data-depth={depth} aria-current={cur ? "page" : undefined} onClick={() => openRoom(r.id)}>
+                    {depth ? <span className="room-branch" aria-hidden="true">└</span> : null}
+                    <span className="room-name">{cur ? roomName : r.name}</span>
+                    {u && <span className="badge" data-testid="room-unread">{u}</span>}
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+          {roomForm ? (() => {
+            const chk = checkRoomName(roomForm.text);
+            const isNew = roomForm.mode === "new";
+            // 置き場所の候補: いちばん上の部屋。名前を変えるときは自分自身を除く。小部屋を持つ部屋は、いちばん上から動かせない
+            const places = topRooms(roomRows).filter((r) => isNew || r.id !== room.id);
+            const locked = !isNew && hasSubRooms(roomRows, room.id);
+            return (
+              <form className="room-form" data-testid="room-form" onSubmit={(e) => { e.preventDefault(); void (isNew ? createRoom(roomForm.text, roomForm.parent || null) : saveRoom(roomForm.text, roomForm.parent)); }}>
+                <label>
+                  <span>{isNew ? "新しいお部屋の名前" : "このお部屋の名前"} <small className={chk === "too_long" ? "over" : ""}>{[...cleanRoomName(roomForm.text)].length}/{ROOM_NAME_LEN}</small></span>
+                  <input data-testid="room-name" autoFocus value={roomForm.text} placeholder="例: セルフケアアプリ" onChange={(e) => setRoomForm({ ...roomForm, text: e.target.value })} />
+                </label>
+                <label>
+                  <span>置き場所</span>
+                  <select data-testid="room-parent" value={roomForm.parent} disabled={locked} onChange={(e) => setRoomForm({ ...roomForm, parent: e.target.value })}>
+                    <option value="">いちばん上（大きなお部屋）</option>
+                    {places.map((r) => <option key={r.id} value={r.id}>「{r.name}」の中</option>)}
+                  </select>
+                </label>
+                {locked && <p className="room-hint">中に小部屋があるので、いちばん上のままです</p>}
+                {isNew && <p className="room-hint">今のお部屋の人（AI も）が、そのまま入ります</p>}
+                <div className="room-form-btns">
+                  <button type="button" onClick={() => setRoomForm(null)}>やめる</button>
+                  <button type="submit" className="btn" data-testid="room-submit" disabled={chk !== "ok" || roomBusy}>{isNew ? "作る" : "変える"}</button>
+                </div>
+              </form>
+            );
+          })() : (
+            <div className="rooms-btns">
+              <button type="button" data-testid="room-new" onClick={() => {
+                // 置き場所の初め: 小部屋にいるならその親の中、ほかはいちばん上
+                const cur = roomRows.find((r) => r.id === room.id);
+                setRoomForm({ mode: "new", text: "", parent: cur?.parent_id ?? "" });
+              }}>＋ 新しいお部屋</button>
+              <button type="button" className="quiet" data-testid="room-rename" onClick={() => setRoomForm({ mode: "rename", text: roomName, parent: roomRows.find((r) => r.id === room.id)?.parent_id ?? "" })}>名前・置き場所</button>
+            </div>
+          )}
+        </nav>
+      )}
       <div className="members" aria-label="メンバー">
         {people.filter((p) => !p.former).map((p) => {
           const inner = (
@@ -698,6 +882,8 @@ export function Chat(props: {
         );
       })()}
       {avatarBusy && <div className="toast" role="status" data-testid="avatar-busy">アイコンを変えています…</div>}
+      {/* 広い画面: 参加者の下を、黒板（左）と会話（右）に分ける（実輝さん 12-22）。狭い画面では、この2つの箱は無いのと同じ（display: contents） */}
+      <div className="room-body">
       {boardRows && (() => {
         const { open, done } = splitBoard(boardRows);
         const shown = boardWide || boardOpen;
@@ -749,6 +935,7 @@ export function Chat(props: {
           </section>
         );
       })()}
+      <div className="room-main">
       {boardDraft && (() => {
         const chk = checkNote(boardDraft.text);
         return (
@@ -801,6 +988,15 @@ export function Chat(props: {
                     return pinnedFrom.has(m.id)
                       ? <span className="pin-suggest done" data-testid="pin-suggest-done">📌 黒板に貼ってあります</span>
                       : <button type="button" className="pin-suggest" data-testid="pin-suggest" onClick={(e) => { e.stopPropagation(); startPin(sug, m.id); }}>📌 黒板に貼る</button>;
+                  })()}
+                  {roomRows && p?.kind === "agent" && m.kind === "text" && !m.deleted_at && (() => {
+                    const sug = roomSuggestionIn(m.body);
+                    if (!sug) return null;
+                    const has = findRoomByName(roomRows, sug.name);
+                    const label = sug.parent ? `${sug.parent} ＞ ${sug.name}` : sug.name;
+                    return has
+                      ? <button type="button" className="pin-suggest done" data-testid="room-suggest-open" onClick={(e) => { e.stopPropagation(); openRoom(has.id); }}>📁 「{has.name}」を開く</button>
+                      : <button type="button" className="pin-suggest" data-testid="room-suggest" disabled={roomBusy} onClick={(e) => { e.stopPropagation(); void createRoom(sug.name, null, sug.parent); }}>📁 「{label}」のお部屋を作る</button>;
                   })()}
                   {selected && (
                     <div className="actions" data-testid="msg-actions" onClick={(e) => e.stopPropagation()}>
@@ -883,6 +1079,8 @@ export function Chat(props: {
           onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); submit(); } }}
         />
         <button className="btn" onClick={submit} disabled={!canSend}>送信</button>
+      </div>
+      </div>
       </div>
     </div>
   );

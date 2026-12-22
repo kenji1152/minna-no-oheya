@@ -4,11 +4,14 @@ import { signOut } from "./login/actions";
 import { MSG_COLS } from "@/lib/columns";
 import { Chat, type Person, type Msg, type ReadRow, type AgentRow, type AvatarRow } from "./chat";
 import type { BoardNote } from "@/lib/board";
+import { pickRoom, type RoomRow } from "@/lib/rooms";
 
 export const dynamic = "force-dynamic";
 const INITIAL = 100;
 
-export default async function Home() {
+export default async function Home({ searchParams }: { searchParams: Promise<{ room?: string | string[] }> }) {
+  const sp = await searchParams;
+  const wanted = typeof sp.room === "string" ? sp.room : null;
   const supabase = await createClient();
   if (!supabase) redirect("/login");
   const { data: auth } = await supabase.auth.getUser();
@@ -16,8 +19,12 @@ export default async function Home() {
 
   // 以降はすべてログイン中ユーザーの権限（RLS付き）。非メンバーなら何も返らない。
   const { data: meId } = await supabase.rpc("whoami");
-  const { data: rooms } = await supabase.from("rooms").select("id, name").limit(1);
-  const room = rooms?.[0];
+  // 自分の部屋の一覧（§20。最後に話した順・未読つき）。古い DB で関数が無ければ、今までどおり最初の1部屋だけ（一覧は出さない）
+  const listed = await supabase.rpc("my_rooms");
+  const roomList: RoomRow[] | null = !listed.error && Array.isArray(listed.data) ? (listed.data as RoomRow[]) : null;
+  const room = roomList
+    ? pickRoom(roomList, wanted)
+    : ((await supabase.from("rooms").select("id, name").limit(1)).data ?? [])[0];
   if (!meId || !room) {
     return (
       <main className="login">
@@ -47,7 +54,9 @@ export default async function Home() {
 
   return (
     <Chat
-      room={room}
+      key={room.id}
+      room={{ id: room.id, name: room.name }}
+      initialRooms={roomList}
       meId={meId as string}
       people={mergeAuthors((people ?? []) as Person[], (authors ?? []) as Pick<Person, "id" | "display_name" | "avatar_key">[])}
       initial={((latest ?? []) as Msg[]).reverse()}

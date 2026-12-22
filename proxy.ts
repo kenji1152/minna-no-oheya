@@ -50,5 +50,5 @@ export async function proxy(request: NextRequest) {
 
 export const config = {
   // manifest・アイコン・静的ファイル・通知用の Service Worker（sw.js。個人情報なし）は公開してよい中身なので対象外。
-  matcher: ["/((?!_next/static|_next/image|manifest.webmanifest|icons/|favicon.ico|sw\\.js$).*)"],
+  matcher: ["/((?!_next/static|_next/image|manifest.webmanifest|icons/|deco/|crayon/|favicon.ico|sw\\.js$).*)"],
 };
