@@ -11,6 +11,7 @@ import { canRetract, idsToRefresh, mergeQuoteCache, trackInflight, type Inflight
 import { firstUnreadSeq, mergeReads, readMark, readTarget, type AgentKeyOf } from "@/lib/read-state";
 import { forgetPushDevice } from "@/lib/push-client";
 import { AVATAR_BUCKET, AVATAR_ERROR_TEXT, changeAvatar, checkAvatarSource, clearAvatarOf, encodeAvatar, type AvatarStore } from "@/lib/avatar";
+import { BOARD_WIDE_QUERY, BOARD_LEN, boardErrorText, checkNote, cleanNote, draftFrom, shortDay, splitBoard, suggestionIn, type BoardNote } from "@/lib/board";
 import { PushToggle } from "./push-toggle";
 
 export type Person = { id: string; kind: "human" | "agent"; display_name: string; avatar_key: string; status: string; former?: boolean };
@@ -82,6 +83,8 @@ export function Chat(props: {
   initialAgents?: AgentRow[];
   /** null: 古い DB でアイコンの写真が使えない（頭文字だけ・変える操作も出さない） */
   initialAvatars?: AvatarRow[] | null;
+  /** null: 古い DB で黒板が使えない（出さない）。docs/design.md §19 */
+  initialBoard?: BoardNote[] | null;
   signOutAction: () => Promise<void>;
 }) {
   const { room, meId, people } = props;
@@ -110,6 +113,21 @@ export function Chat(props: {
   const [avatarRows, setAvatarRows] = useState<AvatarRow[]>(props.initialAvatars ?? []);
   const [avatarsReady, setAvatarsReady] = useState(Array.isArray(props.initialAvatars));
   const [avatarUrls, setAvatarUrls] = useState<Record<string, string>>({}); // 写真のパス → 端末の中だけの URL
+  // 黒板（§19）。null: 古い DB で使えない（出さない）。貼る・済んだ・はがすの権限と上限は DB が守る
+  const [boardRows, setBoardRows] = useState<BoardNote[] | null>(props.initialBoard ?? null);
+  const [boardOpen, setBoardOpen] = useState(false);
+  // Mac など広い画面では、黒板を左にずっと出しておく（実輝さんの希望・2026-12-22）。狭い画面では上の帯（押すと開く）
+  const [boardWide, setBoardWide] = useState(false);
+  useEffect(() => {
+    const mq = window.matchMedia(BOARD_WIDE_QUERY);
+    const on = () => setBoardWide(mq.matches);
+    on();
+    mq.addEventListener("change", on);
+    return () => mq.removeEventListener("change", on);
+  }, []);
+  const [boardSel, setBoardSel] = useState<string | null>(null);       // 操作を開いている札
+  const [boardDraft, setBoardDraft] = useState<{ text: string; source: string | null } | null>(null); // 貼る前の下書き
+  const [boardBusy, setBoardBusy] = useState(false);
   const [extra, setExtra] = useState<Record<string, Msg>>({}); // 引用元のうち、いま読み込んでいる範囲の外にあるもの
   const myRead0 = props.initialReads.find((r) => r.participant_id === meId)?.last_read_seq ?? 0;
   const [readBase, setReadBase] = useState(myRead0); // 「ここから未読」の基準（画面を開いた時／裏から戻った時の自分の既読位置）
@@ -148,13 +166,20 @@ export function Chat(props: {
     if (!av.error && Array.isArray(av.data)) { setAvatarRows(av.data as AvatarRow[]); setAvatarsReady(true); }
   }, [supabase, room.id]);
 
+  // 黒板を取り直す（開いたとき・再接続・復帰・ほかの人が変えた知らせ）。取れなければ今の表示のまま。
+  const fetchBoard = useCallback(async () => {
+    const r = await supabase.rpc("room_board", { p_room_id: room.id });
+    if (!r.error && Array.isArray(r.data)) setBoardRows(r.data as BoardNote[]);
+  }, [supabase, room.id]);
+
   const fetchReads = useCallback(async () => {
     const { data, error } = await supabase.from("room_read_state").select("participant_id, last_read_seq").eq("room_id", room.id);
     if (!error && data) setReads((rs) => mergeReads(rs, data as ReadRow[])); // 最大値で取り込む（古い応答で後戻りしない）
     const ag = await supabase.rpc("room_agents", { p_room_id: room.id });
     if (!ag.error && Array.isArray(ag.data)) setAgentRows(ag.data as AgentRow[]);
     await fetchAvatars();
-  }, [supabase, room.id, fetchAvatars]);
+    await fetchBoard();
+  }, [supabase, room.id, fetchAvatars, fetchBoard]);
 
   // AI に届ける処理（/api/agent-dispatch）を起こす（作業票 #17）。届けるかどうか・まとめ方・上限は DB が決めるので、
   // ここは「起こすだけ」。続けて呼ばれても 15 秒に1回にまとめる（最後の1回は必ず後で起こす）。設定の無い環境では何もしない。
@@ -254,6 +279,25 @@ export function Chat(props: {
       await fetchAvatars();
       flashNotice("頭文字のアイコンに戻しました");
     } finally { setAvatarBusy(false); }
+  };
+
+  // ---- 黒板（§19）
+  const boardCall = async (fn: string, args: Record<string, unknown>, ok: string) => {
+    setBoardBusy(true);
+    try {
+      const { error } = await supabase.rpc(fn, args);
+      if (error) { flashNotice(boardErrorText(error)); if (error.code === "42501") void verifyAccess(); return false; }
+      setBoardSel(null);
+      await fetchBoard();
+      flashNotice(ok);
+      return true;
+    } catch { flashNotice(boardErrorText(null)); return false; } finally { setBoardBusy(false); }
+  };
+  const startPin = (text: string, source: string | null) => { setBoardDraft({ text, source }); setSelectedId(null); setConfirmId(null); setStampOpen(false); };
+  const pinDraft = async () => {
+    if (!boardDraft || checkNote(boardDraft.text) !== "ok") return;
+    const ok = await boardCall("board_add", { p_room_id: room.id, p_body: cleanNote(boardDraft.text), p_source_message_id: boardDraft.source }, "黒板に貼りました");
+    if (ok) { setBoardDraft(null); setBoardOpen(true); }
   };
 
   // 取り消した画像の実ファイルを消す（送信者本人の権限）。消えたことをDBが確かめてから宿題を外す。失敗しても次回の起動で再試行する。
@@ -363,6 +407,11 @@ export function Chat(props: {
           if ((payload as { room_id?: unknown }).room_id !== room.id) return;
           void fetchAvatars();
         })
+        // 黒板: 誰かが貼った・済んだにした・はがした（本文なし）。取り直す
+        .on("broadcast", { event: "board_changed" }, ({ payload }) => {
+          if ((payload as { room_id?: unknown }).room_id !== room.id) return;
+          void fetchBoard();
+        })
         .subscribe((status) => {
           if (status === "SUBSCRIBED") { void verifyAccess(); void ctl.sync(); void fetchReads(); void refreshExtra(); setReadTick((t) => t + 1); setImgTick((t) => t + 1); } // 初回接続・再接続のたびに確認して取り直す
           if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") { ctl.setSyncError(true); void verifyAccess(); }
@@ -394,7 +443,7 @@ export function Chat(props: {
       window.removeEventListener("pageshow", online);
       if (channel) void supabase.removeChannel(channel);
     };
-  }, [supabase, room.id, meId, ctl, verifyAccess, lock, fetchReads, fetchAvatars, refreshExtra, kickDispatch]);
+  }, [supabase, room.id, meId, ctl, verifyAccess, lock, fetchReads, fetchAvatars, fetchBoard, refreshExtra, kickDispatch]);
 
   // キーボードで送信欄が隠れないよう、見えている高さに合わせる（iOSはvisualViewportだけが縮む）。
   useEffect(() => {
@@ -604,11 +653,12 @@ export function Chat(props: {
     );
   };
 
+  const pinnedFrom = new Set((boardRows ?? []).map((n) => n.source_message_id).filter(Boolean));
   let lastDay = "";
   const items = shown.map((m) => ({ key: m.id, m }));
 
   return (
-    <div className="chat">
+    <div className={`chat${boardRows && boardWide ? " with-board" : ""}`}>
       <header className="chat-head">
         <h1>{room.name}</h1>
         <PushToggle supabase={supabase} />
@@ -648,6 +698,72 @@ export function Chat(props: {
         );
       })()}
       {avatarBusy && <div className="toast" role="status" data-testid="avatar-busy">アイコンを変えています…</div>}
+      {boardRows && (() => {
+        const { open, done } = splitBoard(boardRows);
+        const shown = boardWide || boardOpen;
+        return (
+          <section className={`board${shown ? " open" : ""}${boardWide ? " side" : ""}`} data-testid="board" aria-label="黒板">
+            {boardWide
+              ? <div className="board-bar"><b>📌 黒板{open.length > 0 ? `（${open.length}）` : ""}</b></div>
+              : <button type="button" className="board-bar" data-testid="board-toggle" aria-expanded={boardOpen} onClick={() => { setBoardOpen((v) => !v); setBoardSel(null); }}>
+                  <b>📌 黒板{open.length > 0 ? `（${open.length}）` : ""}</b>
+                  {!boardOpen && <span className="board-peek">{open.length ? open[open.length - 1].body : "決まったことを貼っておけます"}</span>}
+                  <span className="board-caret" aria-hidden>{boardOpen ? "▲" : "▼"}</span>
+                </button>}
+            {shown && (
+              <div className="board-body">
+                {open.length === 0 && <p className="board-empty">まだ何も貼っていません。投稿を押して「黒板に貼る」か、「＋ 書く」から貼れます。</p>}
+                <ul>
+                  {open.map((n) => (
+                    <li key={n.id} data-testid="board-note">
+                      <button type="button" className="board-note" aria-expanded={boardSel === n.id} onClick={() => setBoardSel((x) => (x === n.id ? null : n.id))}>
+                        <span>{n.body}</span>
+                        <small>{byId.get(n.created_by)?.display_name ?? "不明"}・{shortDay(n.created_at)}</small>
+                      </button>
+                      {boardSel === n.id && (
+                        <div className="board-actions">
+                          {n.source_message_id && <button type="button" data-testid="board-jump" onClick={() => { if (!boardWide) setBoardOpen(false); void jumpTo(n.source_message_id!); }}>元の投稿</button>}
+                          <button type="button" data-testid="board-done" disabled={boardBusy} onClick={() => void boardCall("board_set_done", { p_note_id: n.id, p_done: true }, "「済んだ」にしました")}>済んだ</button>
+                          <button type="button" className="danger" data-testid="board-remove" disabled={boardBusy} onClick={() => void boardCall("board_remove", { p_note_id: n.id }, "はがしました")}>はがす</button>
+                        </div>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+                {!boardDraft && <button type="button" className="board-add" data-testid="board-add" onClick={() => startPin("", null)}>＋ 書く</button>}
+                {done.length > 0 && (
+                  <details className="board-done-list">
+                    <summary>済んだもの（{done.length}）</summary>
+                    <ul>
+                      {done.map((n) => (
+                        <li key={n.id} data-testid="board-done-note">
+                          <span>{n.body}</span>
+                          <button type="button" disabled={boardBusy} onClick={() => void boardCall("board_set_done", { p_note_id: n.id, p_done: false }, "黒板に戻しました")}>戻す</button>
+                        </li>
+                      ))}
+                    </ul>
+                  </details>
+                )}
+              </div>
+            )}
+          </section>
+        );
+      })()}
+      {boardDraft && (() => {
+        const chk = checkNote(boardDraft.text);
+        return (
+          <div className="board-editor" data-testid="board-editor" role="group" aria-label="黒板に貼る">
+            <label>
+              <span>📌 黒板に貼る <small className={chk === "too_long" ? "over" : ""}>{[...cleanNote(boardDraft.text)].length}/{BOARD_LEN}</small></span>
+              <textarea data-testid="board-text" rows={2} value={boardDraft.text} placeholder="決まったこと（例: 最初の画面は2番でいく）" onChange={(e) => setBoardDraft({ ...boardDraft, text: e.target.value })} />
+            </label>
+            <div className="board-editor-btns">
+              <button type="button" onClick={() => setBoardDraft(null)}>やめる</button>
+              <button type="button" className="btn" data-testid="board-pin" disabled={boardBusy || chk !== "ok"} onClick={() => void pinDraft()}>貼る</button>
+            </div>
+          </div>
+        );
+      })()}
       {snap.syncError && (
         <div className="banner" role="alert">
           最新の内容を取得できていません。
@@ -678,9 +794,18 @@ export function Chat(props: {
                 <div className="bubble-wrap" onClick={(e) => { e.stopPropagation(); if (!m.deleted_at) { setSelectedId(selected ? null : m.id); setConfirmId(null); } }}>
                   {!mine && <span className="who">{p?.display_name ?? "不明"}</span>}
                   {content(m, m.reply_to_id)}
+                  {/* AI の「📌 黒板に貼りますか？「…」」の提案。押すと下書きになる（貼るのは人） */}
+                  {boardRows && p?.kind === "agent" && m.kind === "text" && !m.deleted_at && (() => {
+                    const sug = suggestionIn(m.body);
+                    if (!sug) return null;
+                    return pinnedFrom.has(m.id)
+                      ? <span className="pin-suggest done" data-testid="pin-suggest-done">📌 黒板に貼ってあります</span>
+                      : <button type="button" className="pin-suggest" data-testid="pin-suggest" onClick={(e) => { e.stopPropagation(); startPin(sug, m.id); }}>📌 黒板に貼る</button>;
+                  })()}
                   {selected && (
                     <div className="actions" data-testid="msg-actions" onClick={(e) => e.stopPropagation()}>
                       <button type="button" data-testid="act-reply" onClick={() => startReply(m)}>返信</button>
+                      {boardRows && m.kind === "text" && <button type="button" data-testid="act-pin" onClick={() => startPin(draftFrom(m.body), m.id)}>黒板に貼る</button>}
                       {mine && mayRetract && confirmId !== m.id && <button type="button" data-testid="act-retract" onClick={() => setConfirmId(m.id)}>送信取消</button>}
                       {confirmId === m.id && (
                         <>

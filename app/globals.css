@@ -96,3 +96,43 @@ button.member:focus-visible { outline: 2px solid var(--accent); outline-offset: 
 .chat-image.loading { padding: 40px 28px; color: var(--muted); font-size: 12px; }
 .composer .icon-btn:disabled { opacity: .4; }
 .linkbtn { background: none; border: 0; padding: 0 0 0 6px; color: var(--accent, #4a7fb5); font: inherit; text-decoration: underline; cursor: pointer; }
+
+/* ---- 黒板（§19）。部屋の上の帯。押すと開く ---- */
+.board { border-bottom: 1px solid var(--line); background: #2f4a3a; color: #f4f1e8; font-size: 14px; }
+.board-bar { width: 100%; display: flex; align-items: center; gap: 8px; padding: 8px 14px; background: none; border: 0; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.board-bar b { flex: none; font-weight: 600; }
+.board-peek { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; opacity: .85; font-size: 13px; }
+.board-caret { margin-left: auto; font-size: 10px; opacity: .7; }
+.board-body { padding: 0 14px 10px; max-height: 45vh; overflow-y: auto; }
+.board-body ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.board-empty { margin: 0 0 8px; font-size: 13px; opacity: .85; }
+.board-note { width: 100%; display: grid; gap: 2px; text-align: left; background: rgba(255,255,255,.08); border: 1px solid rgba(255,255,255,.18); border-radius: 8px; padding: 8px 10px; color: inherit; font: inherit; line-height: 1.45; overflow-wrap: anywhere; }
+.board-note small { font-size: 11px; opacity: .7; }
+.board-actions { display: flex; gap: 8px; justify-content: flex-end; padding: 6px 0 2px; }
+.board-actions button, .board-add, .board-done-list button { border: 1px solid rgba(255,255,255,.4); background: transparent; color: inherit; border-radius: 8px; padding: 5px 10px; font-size: 13px; }
+.board-actions button.danger { border-color: #f2a99c; color: #f2a99c; }
+.board-actions button:disabled, .board-done-list button:disabled { opacity: .5; }
+.board-add { margin-top: 8px; }
+.board-done-list { margin-top: 10px; font-size: 13px; opacity: .85; }
+.board-done-list summary { cursor: pointer; }
+.board-done-list li { display: flex; gap: 8px; align-items: center; padding: 4px 0; text-decoration: line-through; text-decoration-color: rgba(255,255,255,.4); }
+.board-done-list li span { flex: 1; overflow-wrap: anywhere; }
+.board-done-list li button { text-decoration: none; flex: none; }
+.board-editor { padding: 8px 14px; border-bottom: 1px solid var(--line); background: #fff; display: grid; gap: 6px; }
+.board-editor label { display: grid; gap: 4px; font-size: 13px; color: var(--muted); }
+.board-editor small { margin-left: 6px; }
+.board-editor small.over { color: var(--danger); }
+.board-editor textarea { font-size: 16px; font-family: inherit; line-height: 1.4; padding: 8px 10px; border-radius: 10px; border: 1px solid var(--line); resize: none; color: var(--ink); }
+.board-editor-btns { display: flex; gap: 8px; justify-content: flex-end; }
+.board-editor-btns button:not(.btn) { border: 1px solid var(--line); background: #fff; color: var(--ink); border-radius: 10px; padding: 8px 12px; font-size: 14px; }
+.board-editor-btns .btn { padding: 8px 16px; font-size: 14px; }
+.board-editor-btns .btn:disabled { opacity: .5; }
+.pin-suggest { display: block; width: fit-content; margin-top: 4px; border: 1px solid #2f4a3a; background: #fff; color: #2f4a3a; border-radius: 12px; padding: 4px 10px; font-size: 12px; }
+.pin-suggest.done { border-style: dashed; opacity: .7; }
+/* 広い画面（Mac など）: 黒板は左にずっと出す。lib/board.ts の BOARD_WIDE_QUERY と同じ幅 */
+@media (min-width: 900px) {
+  .chat.with-board { padding-left: 300px; }
+  .board.side { position: fixed; top: 0; bottom: 0; left: 0; width: 300px; border-bottom: 0; border-right: 1px solid var(--line); display: flex; flex-direction: column; padding-top: env(safe-area-inset-top); }
+  .board.side .board-bar { cursor: default; padding: 14px 14px 10px; font-size: 15px; }
+  .board.side .board-body { flex: 1; max-height: none; }
+}
