@@ -882,6 +882,8 @@ export function Chat(props: {
         );
       })()}
       {avatarBusy && <div className="toast" role="status" data-testid="avatar-busy">アイコンを変えています…</div>}
+      {/* 広い画面: 参加者の下を、黒板（左）と会話（右）に分ける（実輝さん 12-22）。狭い画面では、この2つの箱は無いのと同じ（display: contents） */}
+      <div className="room-body">
       {boardRows && (() => {
         const { open, done } = splitBoard(boardRows);
         const shown = boardWide || boardOpen;
@@ -933,6 +935,7 @@ export function Chat(props: {
           </section>
         );
       })()}
+      <div className="room-main">
       {boardDraft && (() => {
         const chk = checkNote(boardDraft.text);
         return (
@@ -1076,6 +1079,8 @@ export function Chat(props: {
           onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); submit(); } }}
         />
         <button className="btn" onClick={submit} disabled={!canSend}>送信</button>
+      </div>
+      </div>
       </div>
     </div>
   );

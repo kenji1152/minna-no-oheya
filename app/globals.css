@@ -175,14 +175,16 @@ button.member:focus-visible { outline: 2px solid var(--accent); outline-offset: 
 .room-form-btns .btn:disabled { opacity: .5; }
 .pin-suggest:disabled { opacity: .5; }
 
+.room-body, .room-main { display: contents; }
+
 /* 広い画面（Mac など）: 左端にお部屋の一覧、その右に黒板をずっと出す。lib/board.ts の BOARD_WIDE_QUERY と同じ幅 */
 @media (min-width: 900px) {
   .chat.with-rooms { padding-left: 200px; }
-  .chat.with-board { padding-left: 300px; }
-  .chat.with-rooms.with-board { padding-left: 500px; }
+  /* お部屋の中: 上に見出しと参加者、その下を黒板（左 300px）と会話（右）に分ける */
+  .chat.with-board .room-body { display: flex; flex: 1; min-height: 0; }
+  .chat.with-board .room-main { display: flex; flex-direction: column; flex: 1; min-width: 0; position: relative; }
   .rooms.side { position: fixed; top: 0; bottom: 0; left: 0; width: 200px; border-right: 1px solid var(--line); padding: calc(env(safe-area-inset-top) + 10px) 8px 10px; overflow-y: auto; background: #faf8f4; }
-  .with-rooms .board.side { left: 200px; }
-  .board.side { position: fixed; top: 0; bottom: 0; left: 0; width: 300px; border-bottom: 0; border-right: 1px solid var(--line); display: flex; flex-direction: column; padding-top: env(safe-area-inset-top); }
+  .board.side { flex: none; width: 300px; min-height: 0; border-bottom: 0; border-right: 1px solid var(--line); display: flex; flex-direction: column; }
   .board.side .board-bar { cursor: default; padding: 14px 14px 10px; font-size: 15px; }
   .board.side .board-body { flex: 1; max-height: none; }
 }
