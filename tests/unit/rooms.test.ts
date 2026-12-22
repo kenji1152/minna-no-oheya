@@ -1,7 +1,7 @@
 // プロジェクトごとのお部屋（docs/design.md §20）の、端末側の部品の検査。
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { checkRoomName, cleanRoomName, findRoomByName, hasSubRooms, otherUnread, pickRoom, roomErrorText, roomHref, roomSuggestionIn, roomTitle, roomTree, topRooms, unreadLabel, type RoomRow } from "../../lib/rooms.ts";
+import { checkRoomName, cleanRoomName, findRoomByName, foldTree, hasSubRooms, otherUnread, pickRoom, roomErrorText, roomHref, roomSuggestionIn, roomTitle, roomTree, topRooms, unreadLabel, type RoomRow } from "../../lib/rooms.ts";
 
 const row = (id: string, name: string, unread = 0, parent_id: string | null = null): RoomRow => ({ id, name, parent_id, created_at: "2026-12-22T00:00:00Z", last_at: null, unread });
 
@@ -68,4 +68,16 @@ test("入れ子の一覧: 大きなお部屋は中のどれかが話された順
   assert.equal(roomTitle(rooms, "sns", "x"), "SNS");
   assert.equal(roomTitle(rooms, "lost", "x"), "迷子");
   assert.equal(roomTitle(null, "rpg", "そのまま"), "そのまま");
+});
+
+test("畳んだ大きなお部屋: 小部屋を隠し、未読は親に足す。今いる小部屋は隠さない", () => {
+  const rooms = [row("self", "セルフケアアプリ", 1), row("rpg", "分身RPG", 2, "self"), row("mini", "小さなアプリたち", 3, "self"), row("sns", "SNS")];
+  const open = foldTree(rooms, new Set(), "sns");
+  assert.deepEqual(open.map((l) => [l.room.id, l.kids, l.folded, l.hiddenUnread]), [["self", 2, false, 0], ["rpg", 0, false, 0], ["mini", 0, false, 0], ["sns", 0, false, 0]]);
+  const shut = foldTree(rooms, new Set(["self"]), "sns");
+  assert.deepEqual(shut.map((l) => [l.room.id, l.folded, l.hiddenUnread]), [["self", true, 5], ["sns", false, 0]]);
+  const inside = foldTree(rooms, new Set(["self"]), "rpg");
+  assert.deepEqual(inside.map((l) => [l.room.id, l.hiddenUnread]), [["self", 3], ["rpg", 0], ["sns", 0]]);
+  // 小部屋の無い部屋を畳んだことになっていても、何も変わらない
+  assert.deepEqual(foldTree(rooms, new Set(["sns"]), "self").map((l) => [l.room.id, l.folded]), [["self", false], ["rpg", false], ["mini", false], ["sns", false]]);
 });

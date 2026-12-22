@@ -140,8 +140,13 @@ button.member:focus-visible { outline: 2px solid var(--accent); outline-offset: 
 .room-item .room-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .room-item:hover { background: var(--bg); }
 .room-item.current { background: #e3efe7; font-weight: 600; }
-.room-item.sub { padding-left: 14px; font-size: 13px; }
+.room-item.sub { padding-left: 30px; font-size: 13px; }
+.rooms li:not(.has-kids):not(.sub) .room-item { padding-left: 26px; }
 .room-branch { flex: none; color: var(--muted); font-size: 11px; }
+.rooms li.has-kids { display: flex; align-items: center; }
+.rooms li.has-kids .room-item { flex: 1; min-width: 0; padding-left: 2px; }
+.room-fold { flex: none; width: 24px; height: 28px; border: 0; background: none; color: var(--muted); font-size: 15px; cursor: pointer; border-radius: 6px; padding: 0; }
+.room-fold:hover { background: var(--bg); color: var(--ink); }
 .room-form input, .room-form select { width: 100%; min-width: 0; box-sizing: border-box; }
 .room-form label, .room-form { min-width: 0; }
 .room-form select { font-size: 16px; padding: 7px 8px; border-radius: 10px; border: 1px solid var(--line); background: #fff; color: var(--ink); }

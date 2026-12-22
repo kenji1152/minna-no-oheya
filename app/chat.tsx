@@ -12,7 +12,7 @@ import { firstUnreadSeq, mergeReads, readMark, readTarget, type AgentKeyOf } fro
 import { forgetPushDevice } from "@/lib/push-client";
 import { AVATAR_BUCKET, AVATAR_ERROR_TEXT, changeAvatar, checkAvatarSource, clearAvatarOf, encodeAvatar, type AvatarStore } from "@/lib/avatar";
 import { BOARD_WIDE_QUERY, BOARD_LEN, boardErrorText, checkNote, cleanNote, draftFrom, shortDay, splitBoard, suggestionIn, type BoardNote } from "@/lib/board";
-import { checkRoomName, cleanRoomName, findRoomByName, hasSubRooms, otherUnread, ROOM_NAME_LEN, roomErrorText, roomHref, roomSuggestionIn, roomTitle, roomTree, topRooms, unreadLabel, type RoomRow } from "@/lib/rooms";
+import { checkRoomName, cleanRoomName, findRoomByName, foldTree, hasSubRooms, otherUnread, ROOM_NAME_LEN, roomErrorText, roomHref, roomSuggestionIn, roomTitle, topRooms, unreadLabel, type RoomRow } from "@/lib/rooms";
 import { PushToggle } from "./push-toggle";
 
 export type Person = { id: string; kind: "human" | "agent"; display_name: string; avatar_key: string; status: string; former?: boolean };
@@ -133,6 +133,17 @@ export function Chat(props: {
   const [boardBusy, setBoardBusy] = useState(false);
   // プロジェクトごとのお部屋（§20）。null: 古い DB で使えない（一覧を出さない）。作る・名前を変えるの権限と上限は DB が守る
   const [roomRows, setRoomRows] = useState<RoomRow[] | null>(props.initialRooms ?? null);
+  // 畳んだ大きなお部屋（この端末に覚える）
+  const [folded, setFolded] = useState<Set<string>>(() => new Set());
+  useEffect(() => {
+    try { const v = JSON.parse(localStorage.getItem("oheya.folded") ?? "[]"); if (Array.isArray(v)) setFolded(new Set(v.filter((x) => typeof x === "string"))); } catch {}
+  }, []);
+  const toggleFold = (id: string) => setFolded((prev) => {
+    const next = new Set(prev);
+    if (next.has(id)) next.delete(id); else next.add(id);
+    try { localStorage.setItem("oheya.folded", JSON.stringify([...next])); } catch {}
+    return next;
+  });
   const [roomName, setRoomName] = useState(room.name);
   const [roomsOpen, setRoomsOpen] = useState(false); // 狭い画面: 部屋の一覧を開いているか
   // parent: 置き場所（大きなお部屋の id。"" はいちばん上）
@@ -767,11 +778,14 @@ export function Chat(props: {
         <nav className={`rooms${boardWide ? " side" : " drawer"}`} data-testid="rooms" aria-label="お部屋">
           {boardWide && <div className="rooms-title">お部屋</div>}
           <ul>
-            {roomTree(roomRows).map(({ room: r, depth }) => {
+            {foldTree(roomRows, folded, room.id).map(({ room: r, depth, kids, folded: shut, hiddenUnread }) => {
               const cur = r.id === room.id;
-              const u = cur ? null : unreadLabel(r.unread);
+              const u = unreadLabel((cur ? 0 : r.unread) + hiddenUnread);
               return (
-                <li key={r.id} className={depth ? "sub" : undefined}>
+                <li key={r.id} className={`${depth ? "sub" : ""}${kids ? " has-kids" : ""}`.trim() || undefined}>
+                  {kids > 0 && (
+                    <button type="button" className="room-fold" data-testid="room-fold" aria-expanded={!shut} aria-label={`「${r.name}」の小部屋を${shut ? "開く" : "しまう"}`} onClick={() => toggleFold(r.id)}>{shut ? "▸" : "▾"}</button>
+                  )}
                   <button type="button" className={`room-item${cur ? " current" : ""}${depth ? " sub" : ""}`} data-testid="room-item" data-depth={depth} aria-current={cur ? "page" : undefined} onClick={() => openRoom(r.id)}>
                     {depth ? <span className="room-branch" aria-hidden="true">└</span> : null}
                     <span className="room-name">{cur ? roomName : r.name}</span>

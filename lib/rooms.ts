@@ -25,6 +25,23 @@ export function roomTree(rooms: RoomRow[]): RoomLine[] {
   return out;
 }
 
+export type FoldLine = RoomLine & { kids: number; folded: boolean; hiddenUnread: number };
+
+/** 畳んだ大きなお部屋の小部屋を隠した一覧（実輝さん 12-22「トグルでしまえるように」）。
+ * 今いる小部屋だけは、畳んでいても見せる。畳んだ部屋には、隠した小部屋の未読を足して出す。 */
+export function foldTree(rooms: RoomRow[], folded: ReadonlySet<string>, currentId: string): FoldLine[] {
+  const lines = roomTree(rooms);
+  const kids = new Map<string, number>();
+  for (const l of lines) if (l.depth && l.room.parent_id) kids.set(l.room.parent_id, (kids.get(l.room.parent_id) ?? 0) + 1);
+  const hidden = (l: RoomLine) => l.depth === 1 && !!l.room.parent_id && folded.has(l.room.parent_id) && l.room.id !== currentId;
+  const hiddenUnread = new Map<string, number>();
+  for (const l of lines) if (hidden(l)) hiddenUnread.set(l.room.parent_id!, (hiddenUnread.get(l.room.parent_id!) ?? 0) + Math.max(0, l.room.unread ?? 0));
+  return lines.filter((l) => !hidden(l)).map((l) => {
+    const n = l.depth ? 0 : kids.get(l.room.id) ?? 0;
+    return { ...l, kids: n, folded: n > 0 && folded.has(l.room.id), hiddenUnread: l.depth ? 0 : hiddenUnread.get(l.room.id) ?? 0 };
+  });
+}
+
 /** いちばん上の部屋（大きなお部屋）だけ。置き場所を選ぶときに使う。 */
 export function topRooms(rooms: RoomRow[]): RoomRow[] {
   // DB は小部屋を親にさせないので、親の見えない小部屋も候補にしない
