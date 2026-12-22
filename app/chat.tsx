@@ -1074,7 +1074,9 @@ export function Chat(props: {
           onChange={(e) => {
             setText(e.target.value);
             e.target.style.height = "auto";
-            e.target.style.height = `${Math.min(e.target.scrollHeight, 132)}px`;
+            // 高さは文字の高さ＋ふちの太さ（クレヨンのふちは上下10pxずつ。ふちを足さないと打った瞬間に潰れる）
+            const edge = e.target.offsetHeight - e.target.clientHeight;
+            e.target.style.height = `${Math.min(e.target.scrollHeight, 132) + edge}px`;
           }}
           onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); submit(); } }}
         />
