@@ -134,7 +134,17 @@ button.member:focus-visible { outline: 2px solid var(--accent); outline-offset: 
 .rooms-toggle .badge { position: absolute; top: -4px; right: -6px; }
 .badge { display: inline-block; min-width: 18px; padding: 1px 5px; border-radius: 9px; background: var(--danger); color: #fff; font-size: 11px; font-weight: 600; text-align: center; line-height: 16px; }
 .rooms { background: #fff; font-size: 14px; }
-.rooms.drawer { border-bottom: 1px solid var(--line); padding: 6px 10px 10px; max-height: 60vh; overflow-y: auto; }
+.rooms-title { font-weight: 600; font-size: 15px; padding: 4px 10px 8px; }
+/* 狭い画面: 左からすべり出る一覧（画面の一部だけ。後ろはうすく暗く） */
+.rooms.drawer { position: fixed; top: 0; bottom: 0; left: 0; z-index: 60; width: min(82vw, 320px); padding: calc(env(safe-area-inset-top) + 8px) 10px calc(env(safe-area-inset-bottom) + 12px); overflow-y: auto; background: #faf8f4; border-right: 1px solid var(--line); box-shadow: 4px 0 18px rgba(0,0,0,.14); transform: translateX(-104%); visibility: hidden; transition: transform .25s ease, visibility 0s linear .25s; }
+.rooms.drawer.open { transform: none; visibility: visible; transition: transform .25s ease; }
+.rooms-backdrop { position: fixed; inset: 0; z-index: 59; background: rgba(30,30,30,.32); opacity: 0; pointer-events: none; transition: opacity .25s ease; }
+.rooms-backdrop.open { opacity: 1; pointer-events: auto; }
+.rooms-head { display: flex; align-items: center; justify-content: space-between; }
+.rooms-head .rooms-title { padding-bottom: 4px; }
+.rooms-close { border: 0; background: none; font-size: 18px; color: var(--muted); width: 36px; height: 36px; border-radius: 8px; }
+.rooms-close:hover { background: var(--bg); color: var(--ink); }
+@media (prefers-reduced-motion: reduce) { .rooms.drawer, .rooms.drawer.open, .rooms-backdrop { transition: none; } }
 .rooms ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
 .room-item { width: 100%; display: flex; align-items: center; gap: 8px; text-align: left; background: none; border: 0; border-radius: 8px; padding: 9px 10px; font: inherit; color: var(--ink); cursor: pointer; }
 .room-item .room-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -171,7 +181,6 @@ button.member:focus-visible { outline: 2px solid var(--accent); outline-offset: 
   .chat.with-board { padding-left: 300px; }
   .chat.with-rooms.with-board { padding-left: 500px; }
   .rooms.side { position: fixed; top: 0; bottom: 0; left: 0; width: 200px; border-right: 1px solid var(--line); padding: calc(env(safe-area-inset-top) + 10px) 8px 10px; overflow-y: auto; background: #faf8f4; }
-  .rooms-title { font-weight: 600; font-size: 15px; padding: 4px 10px 8px; }
   .with-rooms .board.side { left: 200px; }
   .board.side { position: fixed; top: 0; bottom: 0; left: 0; width: 300px; border-bottom: 0; border-right: 1px solid var(--line); display: flex; flex-direction: column; padding-top: env(safe-area-inset-top); }
   .board.side .board-bar { cursor: default; padding: 14px 14px 10px; font-size: 15px; }

@@ -146,6 +146,12 @@ export function Chat(props: {
   });
   const [roomName, setRoomName] = useState(room.name);
   const [roomsOpen, setRoomsOpen] = useState(false); // 狭い画面: 部屋の一覧を開いているか
+  useEffect(() => {
+    if (!roomsOpen) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") { setRoomsOpen(false); setRoomForm(null); } };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [roomsOpen]);
   // parent: 置き場所（大きなお部屋の id。"" はいちばん上）
   const [roomForm, setRoomForm] = useState<{ mode: "new" | "rename"; text: string; parent: string } | null>(null);
   const [roomBusy, setRoomBusy] = useState(false);
@@ -774,9 +780,18 @@ export function Chat(props: {
         {/* ログアウトの前に、この端末の通知の登録を消す（DB の自分の分・ブラウザの購読・Service Worker） */}
         <form action={async () => { await forgetPushDevice(supabase).catch(() => {}); await props.signOutAction(); }}><button className="link" type="submit">ログアウト</button></form>
       </header>
-      {roomRows && (boardWide || roomsOpen) && (
-        <nav className={`rooms${boardWide ? " side" : " drawer"}`} data-testid="rooms" aria-label="お部屋">
-          {boardWide && <div className="rooms-title">お部屋</div>}
+      {/* 狭い画面: 左からすべり出る一覧（実輝さん 12-22「Slide Over みたいな」）。後ろを押すか ✕ / Esc で閉じる */}
+      {roomRows && !boardWide && (
+        <div className={`rooms-backdrop${roomsOpen ? " open" : ""}`} data-testid="rooms-backdrop" aria-hidden="true" onClick={() => { setRoomsOpen(false); setRoomForm(null); }} />
+      )}
+      {roomRows && (
+        <nav className={`rooms${boardWide ? " side" : ` drawer${roomsOpen ? " open" : ""}`}`} data-testid="rooms" aria-label="お部屋" inert={!boardWide && !roomsOpen}>
+          {boardWide ? <div className="rooms-title">お部屋</div> : (
+            <div className="rooms-head">
+              <span className="rooms-title">お部屋</span>
+              <button type="button" className="rooms-close" data-testid="rooms-close" aria-label="お部屋の一覧を閉じる" onClick={() => { setRoomsOpen(false); setRoomForm(null); }}>✕</button>
+            </div>
+          )}
           <ul>
             {foldTree(roomRows, folded, room.id).map(({ room: r, depth, kids, folded: shut, hiddenUnread }) => {
               const cur = r.id === room.id;
