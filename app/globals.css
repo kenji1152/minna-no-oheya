@@ -129,9 +129,40 @@ button.member:focus-visible { outline: 2px solid var(--accent); outline-offset: 
 .board-editor-btns .btn:disabled { opacity: .5; }
 .pin-suggest { display: block; width: fit-content; margin-top: 4px; border: 1px solid #2f4a3a; background: #fff; color: #2f4a3a; border-radius: 12px; padding: 4px 10px; font-size: 12px; }
 .pin-suggest.done { border-style: dashed; opacity: .7; }
-/* 広い画面（Mac など）: 黒板は左にずっと出す。lib/board.ts の BOARD_WIDE_QUERY と同じ幅 */
+/* プロジェクトごとのお部屋（§20）。狭い画面: 見出しの ☰ で開く一覧。広い画面: 左端にずっと出す */
+.rooms-toggle { position: relative; flex: none; background: none; border: 0; font-size: 20px; line-height: 1; padding: 4px 6px; color: var(--ink); }
+.rooms-toggle .badge { position: absolute; top: -4px; right: -6px; }
+.badge { display: inline-block; min-width: 18px; padding: 1px 5px; border-radius: 9px; background: var(--danger); color: #fff; font-size: 11px; font-weight: 600; text-align: center; line-height: 16px; }
+.rooms { background: #fff; font-size: 14px; }
+.rooms.drawer { border-bottom: 1px solid var(--line); padding: 6px 10px 10px; max-height: 60vh; overflow-y: auto; }
+.rooms ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
+.room-item { width: 100%; display: flex; align-items: center; gap: 8px; text-align: left; background: none; border: 0; border-radius: 8px; padding: 9px 10px; font: inherit; color: var(--ink); cursor: pointer; }
+.room-item span:first-child { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.room-item:hover { background: var(--bg); }
+.room-item.current { background: #e3efe7; font-weight: 600; }
+.rooms-btns { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+.rooms-btns button { border: 1px solid var(--accent); background: #fff; color: var(--accent); border-radius: 8px; padding: 6px 10px; font-size: 13px; }
+.rooms-btns button.quiet { border-color: var(--line); color: var(--muted); }
+.room-form { display: grid; gap: 6px; margin-top: 8px; }
+.room-form label { display: grid; gap: 4px; font-size: 13px; color: var(--muted); }
+.room-form small { margin-left: 6px; }
+.room-form small.over { color: var(--danger); }
+.room-form input { font-size: 16px; padding: 8px 10px; border-radius: 10px; border: 1px solid var(--line); color: var(--ink); }
+.room-hint { margin: 0; font-size: 12px; color: var(--muted); }
+.room-form-btns { display: flex; gap: 8px; justify-content: flex-end; }
+.room-form-btns button:not(.btn) { border: 1px solid var(--line); background: #fff; color: var(--ink); border-radius: 10px; padding: 8px 12px; font-size: 14px; }
+.room-form-btns .btn { padding: 8px 16px; font-size: 14px; }
+.room-form-btns .btn:disabled { opacity: .5; }
+.pin-suggest:disabled { opacity: .5; }
+
+/* 広い画面（Mac など）: 左端にお部屋の一覧、その右に黒板をずっと出す。lib/board.ts の BOARD_WIDE_QUERY と同じ幅 */
 @media (min-width: 900px) {
+  .chat.with-rooms { padding-left: 200px; }
   .chat.with-board { padding-left: 300px; }
+  .chat.with-rooms.with-board { padding-left: 500px; }
+  .rooms.side { position: fixed; top: 0; bottom: 0; left: 0; width: 200px; border-right: 1px solid var(--line); padding: calc(env(safe-area-inset-top) + 10px) 8px 10px; overflow-y: auto; background: #faf8f4; }
+  .rooms-title { font-weight: 600; font-size: 15px; padding: 4px 10px 8px; }
+  .with-rooms .board.side { left: 200px; }
   .board.side { position: fixed; top: 0; bottom: 0; left: 0; width: 300px; border-bottom: 0; border-right: 1px solid var(--line); display: flex; flex-direction: column; padding-top: env(safe-area-inset-top); }
   .board.side .board-bar { cursor: default; padding: 14px 14px 10px; font-size: 15px; }
   .board.side .board-body { flex: 1; max-height: none; }

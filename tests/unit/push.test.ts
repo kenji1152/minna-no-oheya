@@ -46,7 +46,15 @@ test("知らせの文: AI は名前のあとに（AI）。画像・スタンプ�
 test("中身（payload）: 文・同じ投稿の重複をまとめる tag・開く場所（部屋）だけ。端末の鍵や ID は入れない", () => {
   const p = JSON.parse(payloadFor(row()));
   assert.deepEqual(Object.keys(p).sort(), ["body", "tag", "title", "url"]);
-  assert.deepEqual([p.title, p.body, p.tag, p.url], ["テストA", "架空のこんにちは", "m-1", "/"]);
+  assert.deepEqual([p.title, p.body, p.tag, p.url], ["テストA", "架空のこんにちは", "m-1", "/?room=r-1"]);
+});
+
+test("プロジェクトごとのお部屋（§20）: 部屋の名前が分かれば見出しに足す。開く場所はその部屋", () => {
+  const p = JSON.parse(payloadFor(row(), "セルフケアアプリ"));
+  assert.equal(p.title, "テストA・セルフケアアプリ");
+  assert.equal(p.url, "/?room=r-1");
+  const ai = JSON.parse(payloadFor(row({ sender_name: "Claude", sender_kind: "agent" }), "たけぽん"));
+  assert.equal(ai.title, "Claude（AI）・たけぽん");
 });
 
 // ======================================================================== 送る形
@@ -134,4 +142,16 @@ test("1回分: 端末の鍵が壊れていても、その端末だけ失敗に�
   const d = device();
   const q = deps([[row({ subscription_id: "bad", p256dh: "B" + "A".repeat(86), auth: d.authB64 }), row({ subscription_id: "good", p256dh: d.p256dh, auth: d.authB64 })]], () => 201);
   assert.deepEqual(await runPushHook({ ...q, vapid }), { configured: true, sent: 1, gone: 0, failed: 1 });
+});
+
+test("1回分: 部屋の名前は1回だけまとめて聞く。名前が取れなくても通知は送る（§20）", async () => {
+  const d = device();
+  const r = (n: number, room: string) => row({ outbox_id: n, room_id: room, p256dh: d.p256dh, auth: d.authB64 });
+  const asked: string[][] = [];
+  const q = deps([[r(1, "r-1"), r(2, "r-1"), r(3, "r-2")]], () => 201);
+  const s = await runPushHook({ ...q, vapid, roomNames: async (ids) => { asked.push(ids); return new Map([["r-1", "部屋1"]]); } });
+  assert.equal(s.sent, 3);
+  assert.deepEqual(asked.map((x) => [...x].sort()), [["r-1", "r-2"]]);
+  const broken = deps([[r(1, "r-1")]], () => 201);
+  assert.equal((await runPushHook({ ...broken, vapid, roomNames: async () => { throw new Error("db down"); } })).sent, 1);
 });

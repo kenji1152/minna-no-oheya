@@ -35,10 +35,14 @@ export function notificationText(r: Pick<PushRow, "sender_name" | "sender_kind" 
   return { title, body: flat.length > BODY_MAX ? flat.slice(0, BODY_MAX - 1).join("") + "…" : flat.join("") };
 }
 
-/** 端末へ渡す中身（暗号化される）。tag は投稿ID（同じ投稿の知らせが重なったら1つにまとめる）。開く場所は部屋（今は1部屋なので /）。 */
-export function payloadFor(r: PushRow): string {
+/**
+ * 端末へ渡す中身（暗号化される）。tag は投稿ID（同じ投稿の知らせが重なったら1つにまとめる）。
+ * 開く場所はその部屋（§20）。部屋の名前が分かれば、見出しに「・部屋の名前」を足す（どのプロジェクトの話か分かるように）。
+ */
+export function payloadFor(r: PushRow, roomName?: string | null): string {
   const t = notificationText(r);
-  return JSON.stringify({ title: t.title, body: t.body, tag: r.message_id, url: "/" });
+  const title = roomName ? `${t.title}・${roomName}` : t.title;
+  return JSON.stringify({ title, body: t.body, tag: r.message_id, url: `/?room=${encodeURIComponent(r.room_id)}` });
 }
 
 export function vapidFromEnv(env: Record<string, string | undefined>): Vapid | null {
@@ -71,6 +75,8 @@ export type PushDeps = {
   finish: (outboxIds: Array<number | string>, gone: string[]) => Promise<void>;
   fetch: typeof fetch;
   vapid: Vapid | null;
+  /** 部屋の名前（取れなければ見出しに足さないだけ。通知は送る） */
+  roomNames?: (ids: string[]) => Promise<Map<string, string>>;
 };
 export type PushSummary = { configured: boolean; sent: number; gone: number; failed: number };
 
@@ -81,9 +87,11 @@ export async function runPushHook(deps: PushDeps): Promise<PushSummary> {
     const rows = await deps.claim(LIMIT);
     if (!rows.length) break;
     const gone: string[] = [];
+    let names = new Map<string, string>();
+    if (deps.roomNames) { try { names = await deps.roomNames([...new Set(rows.map((r) => r.room_id))]); } catch { /* 名前なしで送る */ } }
     await Promise.all(rows.map(async (r) => {
       try {
-        const { url, init } = buildPushRequest(r, deps.vapid!, payloadFor(r));
+        const { url, init } = buildPushRequest(r, deps.vapid!, payloadFor(r, names.get(r.room_id)));
         const res = await deps.fetch(url, { ...init, signal: AbortSignal.timeout(10_000) });
         if (res.ok) s.sent++;
         else if (res.status === 404 || res.status === 410) { s.gone++; gone.push(r.subscription_id); }
@@ -109,5 +117,16 @@ export function supabasePushQueue(admin: RpcClient): Pick<PushDeps, "claim" | "f
       const { error } = await admin.rpc("push_finish", { p_outbox_ids: ids, p_gone: gone });
       if (error) throw new Error(`通知の結果の記録: ${error.message}`);
     },
+  };
+}
+
+/** 部屋の名前を管理用キーで読む（rooms は管理用キーで読める。20261216000003）。 */
+export function supabaseRoomNames(admin: unknown): (ids: string[]) => Promise<Map<string, string>> {
+  type Q = { from: (t: string) => { select: (c: string) => { in: (k: string, v: string[]) => PromiseLike<{ data: unknown; error: { message: string } | null }> } } };
+  return async (ids) => {
+    if (!ids.length) return new Map();
+    const { data, error } = await (admin as Q).from("rooms").select("id, name").in("id", ids);
+    if (error) throw new Error(`部屋の名前: ${error.message}`);
+    return new Map(((data ?? []) as { id: string; name: string }[]).map((r) => [r.id, r.name]));
   };
 }

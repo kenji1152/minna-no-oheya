@@ -111,7 +111,7 @@ test("まとめる: 動いている依頼がある間の投稿は依頼を増や
   assert.equal((await jobsIn(room, f.pClaude)).length, 1, "3件の投稿でも依頼は1件");
   const [c1] = await claimIn(room, ["claude"]);
   assert.equal(c1.must_reply, false);
-  assert.equal(c1.body, ["（ここから、まだ読んでいない投稿）", "テストA: 1つめ", "テストB: 2つめ", "テストA: 3つめ", "  改行あり"].join("\n"));
+  assert.equal(c1.body, ["（部屋: テスト部屋）", "（ここから、まだ読んでいない投稿）", "テストA: 1つめ", "テストB: 2つめ", "テストA: 3つめ", "  改行あり"].join("\n"));
   // 届け中・届いた後の投稿も、依頼を増やさない
   await send(room, "4つめ");
   assert.equal((await finish(c1.job_id)), "delivered");
@@ -124,7 +124,7 @@ test("まとめる: 動いている依頼がある間の投稿は依頼を増や
   assert.equal(open.length, 1);
   assert.equal(open[0].state, "pending");
   const [c2] = await claimIn(room, ["claude"]);
-  assert.equal(c2.body, ["（前の会話・参考）", "テストA: 1つめ", "テストB: 2つめ", "テストA: 3つめ", "  改行あり", "（ここから、まだ読んでいない投稿）", "テストA: 4つめ", "テストB: 5つめ"].join("\n"));
+  assert.equal(c2.body, ["（部屋: テスト部屋）", "（前の会話・参考）", "テストA: 1つめ", "テストB: 2つめ", "テストA: 3つめ", "  改行あり", "（ここから、まだ読んでいない投稿）", "テストA: 4つめ", "テストB: 5つめ"].join("\n"));
   // ラバちゃんの依頼は別（Claude の依頼とは関係なく、1件のまま全部をまとめて持っている）
   const [l1] = await claimIn(room, ["lava"]);
   assert.match(l1.body, /テストA: 1つめ[\s\S]*テストB: 5つめ$/);
